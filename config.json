@@ -1,0 +1,115 @@
+{
+  "dry_run": false,
+  "timezone": "Europe/Moscow",
+  "check_interval_seconds": 300,
+  "rules": {
+    "topup_amount": 1000,
+    "budget_trigger_lt": 150,
+    "stock_min": 30,
+    "stock_skip_prefixes": [
+      "RDYJ"
+    ],
+    "spend_share_lt_pct": 25,
+    "no_order_spend_plus_topup_lt": 2200,
+    "recent_action_cooldown_seconds": 300,
+    "dedupe_same_sku_by_spend": true,
+    "account_daily_topup_limit": 100000,
+    "campaign_daily_topup_limit": 30000,
+    "campaign_daily_topup_count_limit": 30,
+    "topup_verify_timeout_seconds": 120,
+    "topup_verify_interval_seconds": 5,
+    "start_verify_delays_seconds": [
+      15,
+      75
+    ],
+    "start_verify_confirm_attempts": 3,
+    "start_verify_confirm_interval_seconds": 10,
+    "heartbeat_stale_seconds": 600
+  },
+  "campaigns": [
+    {
+      "id": 37801122,
+      "name": "浴室层架-30GG-自-推荐",
+      "auto_start_zero_budget": true,
+      "enabled": false
+    },
+    {
+      "id": 37648081,
+      "name": "三角篮2GW-自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 37454970,
+      "name": "浴室层架-40GG-自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 37286019,
+      "name": "皂碟-自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 37285761,
+      "name": "电热-XL1 5060G-自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 37285743,
+      "name": "毛巾杆-不锈钢-自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 37285701,
+      "name": "吹风机支架-T001-自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 37073953,
+      "name": "浴巾架C150-手-搜索",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 36847390,
+      "name": "浴巾架XL2-自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 36847387,
+      "name": "厕纸架带盖-自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 36757162,
+      "name": "挂钩2G -自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 36345089,
+      "name": "浴室层架 30G-自-推荐",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 36275031,
+      "name": "厕纸架 D1G 手-搜索",
+      "auto_start_zero_budget": true
+    },
+    {
+      "id": 35895438,
+      "name": "浴室层架 40G",
+      "auto_start_zero_budget": true,
+      "enabled": false
+    },
+    {
+      "id": 35889688,
+      "name": "浴巾架 C1-50",
+      "auto_start_zero_budget": true,
+      "enabled": false
+    },
+    {
+      "id": 35739117,
+      "name": "三角篮 X1-2GG-自-推荐",
+      "auto_start_zero_budget": true,
+      "enabled": false
+    }
+  ]
+}
