@@ -1,0 +1,314 @@
+# Bid Automation Rules
+
+Last updated: 2026-06-30, Europe/Moscow.
+
+Purpose: local decision rules for WB promotion bid automation. This document contains project-owned strategy. WB official behavior, payment modes, placement definitions, and source-page references stay in `docs/WB_PROMOTION_RULES.md`.
+
+Do not store tokens, cookies, logs, database files, or exported CSV data in this document or in Git.
+
+## Scope
+
+- Budget automation and bid automation are separate business areas.
+- Search keyword bid automation and recommendation placement bid automation are separate sub-areas.
+- CPM manual search keyword rules are currently validated through the open WB API.
+- Recommendation placement bid rules are conservative because no separate recommendation-placement competitive/leader/top recommended price has been confirmed through the open API.
+- Unified CPM and CPC automation are not covered by these rules yet.
+
+## Local Program
+
+Current local entrypoint:
+
+```powershell
+python wb_bid_monitor.py --once --campaign-id 37073953
+```
+
+Default behavior is monitor-only. Live bid writes require both:
+
+```powershell
+--apply
+--campaign-id <campaign_id>
+--search-only or --recommendation-only
+```
+
+Applying to all enabled campaigns is blocked unless `config.json` explicitly sets:
+
+```json
+"bid_automation": {
+  "allow_apply_all_campaigns": true
+}
+```
+
+Search keyword and recommendation placement rules can be run separately:
+
+```powershell
+python wb_bid_monitor.py --once --campaign-id 37073953 --search-only
+python wb_bid_monitor.py --once --campaign-id 37073953 --recommendation-only
+```
+
+## Search Keyword Bid 1.0
+
+Chinese rule name: `搜索关键词出价 1.0`.
+
+Confirmed locally on 2026-06-30 for manual CPM search campaigns.
+
+- Current search and recommendation placement bids are readable from `GET /api/advert/v2/adverts` in `nm_settings[].bids_kopecks`.
+- Search-level recommendation values are readable from `GET /api/advert/v0/bids/recommendations` in `base.competitiveBid`, `base.leadersBid`, and `base.top2`.
+- Search keyword/cluster recommendation values are readable from `normQueries[]`:
+  - `reachMin.bidKopecks` = `R50`, coverage around 50-60%.
+  - `reachMedium.bidKopecks` = `R61`, coverage around 61-75%.
+  - `reachMax.bidKopecks` = `R76`, coverage around 76-100%.
+- Active and excluded keyword clusters are readable from `POST /adv/v0/normquery/list`.
+- Current keyword-specific bids are readable from `POST /adv/v0/normquery/get-bids`.
+- Keyword bids are writable through `POST /adv/v0/normquery/bids`.
+- Keyword exclusion is writable through `POST /adv/v0/normquery/set-minus` after first reading and preserving the existing minus list.
+- Keyword bid updates can be asynchronous; verify after a delay before treating the action as complete.
+- The tested keyword bid API enforces a minimum keyword bid of `350 RUB`; never submit a keyword bid below that value unless a later API response proves the minimum has changed.
+
+### Score Inputs
+
+Build keyword scores from this campaign's own historical distribution, not from fixed cross-campaign thresholds.
+
+- Long window: from campaign creation date to today, or the maximum API window available.
+- Recent window: last 7 days.
+- Baseline sample: active keywords with at least 10 clicks.
+- Metrics:
+  - clicks
+  - CTR
+  - cart-add rate (`atbs / clicks`)
+  - click-to-order rate (`orders / clicks`)
+  - CPC
+  - recent 7-day trend
+  - no-order spend distribution
+- Minimum data for automatic keyword bid changes: `100` impressions/views for that keyword cluster. Low-volume keywords are scored and logged, but held until enough data exists.
+
+Keyword score:
+
+```text
+10% click volume
++15% CTR
++25% cart-add rate
++35% click-to-order rate
++10% CPC control
++ 5% recent 7-day trend
++ order bonuses
+- wasted-spend penalties
+```
+
+### Score Grades And Actions
+
+```text
+A: score >= 75
+B: 60 <= score < 75
+C: 45 <= score < 60
+D: 30 <= score < 45
+E: score < 30
+```
+
+- A core:
+  - Keep.
+  - Use keyword `R76 + buffer`.
+  - Do not cap A keywords by the search-level leader recommendation because strong keywords can legitimately need an R76 above the search-level average.
+  - If an A keyword has no orders for 7 days but still has strong cart adds, downgrade to B instead of disabling.
+  - If an A keyword has no orders for 14 days and cart-add quality declines, downgrade to C or D.
+- B keep:
+  - Strong B: if recent 7-day orders exist, or historical orders are at least 3 and cart-add rate is above this campaign's median, use keyword `R76 + buffer`.
+  - Ordinary B: use keyword `R61 + buffer`.
+  - Cost-heavy B: if CPC or CPA is poor, use keyword `R61 + buffer` even if historical orders exist.
+  - Do not apply `R76 + buffer` to all B keywords by default.
+- C observe:
+  - Keep for more data.
+  - If cart-add signal exists, use keyword `R61 + buffer`.
+  - Otherwise use keyword `R50 + buffer`.
+  - If it reaches 20-30 additional clicks with no cart adds or orders, downgrade to D.
+- D lower:
+  - Lower to keyword `R50 + buffer`, respecting the API minimum bid.
+  - Observe for 7 days after lowering.
+  - If the keyword still has no cart adds or orders after the observation window, downgrade to E.
+- E disable candidate:
+  - Prefer disabling when the keyword has clear wasted spend or semantic mismatch.
+  - If not disabling yet, set no higher than keyword `R50 + buffer` or the API minimum bid.
+
+### Buffer And Bid Rounding
+
+Use a small buffer above the chosen real-time recommendation to avoid sitting exactly on the recommendation threshold.
+
+```text
+buffer = min(10 RUB, max(5 RUB, recommendation * 1%))
+target_bid = round_to_5(recommendation + buffer)
+target_bid = max(target_bid, 350 RUB)
+```
+
+Implementation detail: search keyword targets are rounded up to the next 5 RUB step after adding the buffer, so the final target does not fall below the selected real-time recommendation plus buffer.
+
+Examples:
+
+```text
+350 -> 355
+485 -> 490
+870 -> 880
+1005 -> 1015
+1500 -> 1510
+```
+
+The buffer should not be used to rescue weak keywords. It is a stability margin around the chosen grade-based target.
+
+### Search-Level Recommendations
+
+Search-level `competitiveBid` and `leadersBid` are campaign-level environment signals. They do not replace keyword-level `R50/R61/R76`.
+
+- A keywords:
+  - Do not hard-cap by search-level `leadersBid`.
+  - Use keyword `R76 + buffer` unless the keyword has recently deteriorated.
+- Strong B keywords:
+  - May use keyword `R76 + buffer`, but with single-change and daily-change limits.
+- Ordinary or cost-heavy B keywords:
+  - Prefer keyword `R61 + buffer`.
+- C keywords:
+  - Prefer keyword `R50/R61 + buffer`; search-level `leadersBid` can be used as a soft ceiling.
+- D/E keywords:
+  - Search-level `competitiveBid` is a strong ceiling.
+  - Do not chase high keyword `R76` values for weak keywords.
+
+When keyword recommendations are missing:
+
+- A: use search-level `leadersBid + buffer` only if recent orders confirm quality; otherwise keep current bid.
+- B: use search-level `competitiveBid` to `leadersBid` depending on recent orders.
+- C: use search-level `competitiveBid` or keep current bid until more data is available.
+- D/E: use the API minimum bid or disable, depending on semantic fit and wasted spend.
+
+### Cooldowns And Execution Limits
+
+- Monitor recommendations and scores every 30 minutes.
+- Default keyword bid cooldown: 6 hours per keyword.
+- In cooldown, record recommendation changes but do not follow every fluctuation.
+- Early adjustment is allowed only when the new target differs from the current bid by at least 15% and at least 100 RUB, and the action direction matches the keyword grade:
+  - A/B: early upward adjustment allowed only for strong keywords.
+  - D/E: early downward adjustment allowed; do not early chase upward movement.
+- Each keyword should change at most 2 times per day.
+- Each campaign should change only a limited batch per run in automated mode.
+- Disable actions should not be auto-reversed within 24 hours; re-enable only after review or a separate recovery rule.
+
+### Required Logging
+
+Every keyword bid or exclusion action must log:
+
+- campaign id
+- nm id
+- keyword/norm query
+- active or excluded state before and after
+- current bid
+- target bid
+- `R50`, `R61`, `R76` at decision time
+- search-level competitive and leader values when available
+- score and grade
+- historical window and recent window
+- previous value, new value, delta
+- API response and verification result
+
+## Recommendation Placement Bid 1.0
+
+Chinese rule name: `推荐出价 1.0`.
+
+Purpose: manage manual CPM recommendation-placement bids when WB does not expose a separate recommendation-placement competitive/leader/top recommendation price.
+
+Confirmed locally on 2026-06-30 for manual CPM campaigns:
+
+- Current recommendation placement bid is readable from `GET /api/advert/v2/adverts` in `nm_settings[].bids_kopecks.recommendations`.
+- Current search placement bid is separately readable in `nm_settings[].bids_kopecks.search`.
+- `GET /api/advert/v0/bids/recommendations` exposes search-level and search keyword recommendations, but no separate recommendation-placement competitive/leader/top value was confirmed.
+- Therefore recommendation-placement automation must not use search keyword `R50/R61/R76` as recommendation-placement targets.
+
+### Operating Principle
+
+Use small controlled bid tests based on recommendation-placement performance. Do not chase search recommendation prices.
+
+- Adjust at most 2 times per day per campaign/nm recommendation placement.
+- Each adjustment must be no more than `60 RUB` up or down.
+- Default adjustment step should be smaller than the maximum, for example `20-30 RUB`; use `60 RUB` only when evidence is strong.
+- Never change recommendation bid more often than every 6 hours.
+- If data is weak or attribution is unclear, hold the bid rather than changing it.
+
+### Recommendation Performance Inputs
+
+Use the longest available recent history, but make the decision from a combination of long-window and recent-window evidence.
+
+- Long window: from campaign creation date to today, or maximum API window available.
+- Recent window: last 7 days.
+- Minimum evidence before changing:
+  - prefer at least 500 recommendation impressions, or
+  - at least 20 recommendation clicks, or
+  - clear orders/cart-adds from recommendation placement.
+
+Metrics:
+
+- recommendation impressions
+- recommendation clicks
+- recommendation CTR
+- recommendation CPC/CPM
+- recommendation cart adds
+- recommendation orders and shks when available
+- spend without orders
+- recent 7-day direction compared with long-window baseline
+
+If the open API cannot split recommendation-placement statistics from search statistics for a campaign, keep recommendation automation in monitor-only until the placement split is validated.
+
+### Adjustment Rules
+
+Increase recommendation bid only when recommendation-placement traffic appears valuable and under-supplied:
+
+- recent 7-day recommendation orders exist, or
+- cart-add rate is above this campaign's recommendation baseline and spend is controlled, or
+- CTR and cart-add trend improve while impressions remain low.
+
+Increase step:
+
+```text
+normal increase: +20 to +30 RUB
+maximum increase: +60 RUB
+```
+
+Decrease recommendation bid when recommendation-placement traffic is weak or expensive:
+
+- meaningful spend with no orders and weak cart adds
+- CTR below this campaign's recommendation baseline
+- CPC/CPM rising while cart-add/order signal does not improve
+- recent 7 days deteriorate versus long-window baseline
+
+Decrease step:
+
+```text
+normal decrease: -20 to -30 RUB
+maximum decrease: -60 RUB
+```
+
+Hold the bid when:
+
+- data volume is too low
+- recommendation-placement statistics cannot be separated from search
+- results are mixed, for example cart adds exist but no orders yet
+- a bid was changed within the cooldown window
+
+### Guardrails
+
+- Per-change absolute limit: `60 RUB`.
+- Per-day change count limit: 2.
+- Per-keyword/search bid automation must stay separate from recommendation-placement automation.
+- Do not use search keyword `R76` to raise recommendation-placement bids.
+- Do not let recommendation bid changes interfere with budget top-up rules.
+- Use campaign-level min/max recommendation bid guardrails once configured; until then, require manual review before large day-over-day drift accumulates.
+- Log every recommendation bid decision, including hold decisions.
+
+Required log fields:
+
+- campaign id
+- nm id
+- previous recommendation bid
+- new recommendation bid, if changed
+- delta
+- decision: increase, decrease, hold
+- long-window metrics
+- recent 7-day metrics
+- reason
+- daily change count
+- last change time
+- API response and verification result

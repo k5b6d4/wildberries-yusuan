@@ -44,6 +44,32 @@ python wb_ad_budget_monitor.py --once
 python wb_ad_budget_monitor.py
 ```
 
+## 本地出价监控
+
+手动 CPM 搜索关键词出价和推荐位出价使用独立程序，不和预算充值主程序混在一起。默认只监控并记录建议，不会写 WB 后台：
+
+```powershell
+python wb_bid_monitor.py --once --campaign-id 37073953
+```
+
+只跑搜索关键词规则：
+
+```powershell
+python wb_bid_monitor.py --once --campaign-id 37073953 --search-only
+```
+
+只跑推荐位规则：
+
+```powershell
+python wb_bid_monitor.py --once --campaign-id 37073953 --recommendation-only
+```
+
+真实改价必须显式加 `--apply`，并且必须指定计划 ID 和写价范围：
+
+```powershell
+python wb_bid_monitor.py --once --apply --campaign-id 37073953 --search-only
+```
+
 带自动重启守护运行：
 
 ```powershell

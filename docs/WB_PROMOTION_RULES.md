@@ -237,3 +237,16 @@ These are source image links from the instruction pages. Use the original pages 
   - require min/max bid guardrails per campaign or SKU
   - add cooldowns
   - never modify cluster bids until cluster data volume and mapping are validated
+
+Project-owned bid strategy versions now live in:
+
+```text
+docs/BID_AUTOMATION_RULES.md
+```
+
+Current local bid rule versions:
+
+```text
+搜索关键词出价 1.0
+推荐出价 1.0
+```

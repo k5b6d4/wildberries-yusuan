@@ -26,6 +26,29 @@
     "start_verify_confirm_interval_seconds": 10,
     "heartbeat_stale_seconds": 600
   },
+  "bid_automation": {
+    "monitor_interval_seconds": 1800,
+    "allow_apply_all_campaigns": false,
+    "keyword_min_bid": 350,
+    "keyword_min_views_to_change": 100,
+    "keyword_cooldown_seconds": 21600,
+    "keyword_daily_change_limit": 2,
+    "keyword_max_increase_per_run": 100,
+    "keyword_min_delta_to_change": 5,
+    "keyword_batch_size": 8,
+    "recommendation_step": 30,
+    "recommendation_max_step": 60,
+    "recommendation_min_bid": 50,
+    "recommendation_cooldown_seconds": 21600,
+    "recommendation_daily_change_limit": 2,
+    "recent_days": 7,
+    "max_history_days": 30,
+    "verify_delays_seconds": [
+      10,
+      20,
+      30
+    ]
+  },
   "campaigns": [
     {
       "id": 37801122,

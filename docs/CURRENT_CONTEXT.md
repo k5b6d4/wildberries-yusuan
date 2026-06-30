@@ -14,6 +14,18 @@
 http://127.0.0.1:8787
 ```
 
+## 文档和业务区域分工
+
+当前仓库按“未来 WB 推广运营 app”的方向整理文档：
+
+```text
+docs/WB_PROMOTION_RULES.md   # WB 官方推广规则、接口结论、平台约束
+docs/BID_AUTOMATION_RULES.md # 本地出价自动化策略版本：搜索关键词出价 1.0、推荐出价 1.0
+docs/PROJECT_AREAS.md        # 预算、搜索出价、推荐出价、数据源、网页 app 的业务边界
+```
+
+当前已新增独立本地出价程序 `wb_bid_monitor.py`，不塞进预算监控主脚本。默认是 monitor-only，只记录搜索关键词和推荐位出价建议；真实写价必须显式使用 `--apply --campaign-id <计划ID>`。
+
 ## 当前核心规则
 
 ```text
