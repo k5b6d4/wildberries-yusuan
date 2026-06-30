@@ -31,7 +31,7 @@
       "id": 37801122,
       "name": "浴室层架-30GG-自-推荐",
       "auto_start_zero_budget": true,
-      "enabled": false
+      "enabled": true
     },
     {
       "id": 37648081,
@@ -97,7 +97,7 @@
       "id": 35895438,
       "name": "浴室层架 40G",
       "auto_start_zero_budget": true,
-      "enabled": false
+      "enabled": true
     },
     {
       "id": 35889688,
