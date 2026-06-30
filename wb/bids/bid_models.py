@@ -1,0 +1,201 @@
+"""Bid automation models, constants, and shared pure helpers."""
+
+from dataclasses import dataclass
+from datetime import datetime
+import math
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from wb.budget.budget_models import STATUS_ACTIVE, STATUS_PAUSED
+
+SEARCH_RULE_NAME = "search_keyword_bid_1.0"
+RECOMMENDATION_RULE_NAME = "recommendation_bid_1.0"
+
+DEFAULT_RULES = {
+    "monitor_interval_seconds": 1800,
+    "keyword_min_bid": 350,
+    "keyword_min_views_to_change": 100,
+    "keyword_cooldown_seconds": 21600,
+    "keyword_daily_change_limit": 2,
+    "keyword_max_increase_per_run": 100,
+    "keyword_min_delta_to_change": 5,
+    "keyword_batch_size": 8,
+    "recommendation_step": 30,
+    "recommendation_max_step": 60,
+    "recommendation_min_bid": 50,
+    "recommendation_cooldown_seconds": 21600,
+    "recommendation_daily_change_limit": 2,
+    "recent_days": 7,
+    "max_history_days": 30,
+    "verify_delays_seconds": [10, 20, 30],
+}
+
+
+@dataclass
+class CampaignContext:
+    campaign_id: int
+    configured_name: str
+    api_name: str
+    advert: dict[str, Any]
+    nm_id: int
+    status: int | None
+    search_bid: float | None
+    recommendation_bid: float | None
+
+
+@dataclass
+class KeywordPlan:
+    campaign_id: int
+    campaign_name: str
+    nm_id: int
+    keyword: str
+    state: str
+    current_bid: float | None
+    bid_source: str
+    target_bid: int | None
+    delta: float | None
+    score: float | None
+    grade: str | None
+    decision: str
+    reason: str
+    r50: float | None
+    r61: float | None
+    r76: float | None
+    search_competitive: float | None
+    search_leader: float | None
+    search_top2: float | None
+    stats: dict[str, Any]
+
+
+@dataclass
+class RecommendationPlan:
+    campaign_id: int
+    campaign_name: str
+    nm_id: int
+    current_bid: float | None
+    target_bid: int | None
+    delta: float | None
+    decision: str
+    reason: str
+    stats: dict[str, Any]
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    result = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def bid_rules(config: dict[str, Any]) -> dict[str, Any]:
+    return deep_merge(DEFAULT_RULES, config.get("bid_automation", {}))
+
+
+def enabled_campaigns(config: dict[str, Any]) -> list[dict[str, Any]]:
+    return [item for item in config.get("campaigns", []) if item.get("enabled", True)]
+
+
+def selected_campaigns(config: dict[str, Any], selected_ids: set[int]) -> list[dict[str, Any]]:
+    campaigns = enabled_campaigns(config)
+    if selected_ids:
+        campaigns = [item for item in campaigns if int(item["id"]) in selected_ids]
+    return campaigns
+
+
+def today_string(timezone: ZoneInfo) -> str:
+    return datetime.now(timezone).strftime("%Y-%m-%d")
+
+
+def rub_from_kopecks(value: Any) -> float | None:
+    if not isinstance(value, (int, float)):
+        return None
+    return round(float(value) / 100, 2)
+
+
+def bid_buffer(recommendation: float | None) -> float | None:
+    if recommendation is None:
+        return None
+    return min(10.0, max(5.0, recommendation * 0.01))
+
+
+def round_to_5(value: float) -> int:
+    return int(round(value / 5) * 5)
+
+
+def ceil_to_5(value: float) -> int:
+    return int(math.ceil(value / 5) * 5)
+
+
+def floor_to_5(value: float) -> int:
+    return int(math.floor(value / 5) * 5)
+
+
+def pct(num: float, den: float) -> float:
+    return num / den * 100 if den else 0.0
+
+
+def div(num: float, den: float) -> float | None:
+    return num / den if den else None
+
+
+def percentile(values: list[float | None], p: float) -> float | None:
+    clean = sorted(value for value in values if value is not None)
+    if not clean:
+        return None
+    if len(clean) == 1:
+        return clean[0]
+    index = (len(clean) - 1) * p
+    low = int(index)
+    high = min(low + 1, len(clean) - 1)
+    frac = index - low
+    return clean[low] * (1 - frac) + clean[high] * frac
+
+
+def clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
+    return max(low, min(high, value))
+
+
+def normalized(value: float | None, p25: float | None, p75: float | None, reverse: bool = False) -> float:
+    if value is None or p25 is None or p75 is None or p25 == p75:
+        return 50.0
+    raw = (value - p25) / (p75 - p25) * 50 + 25
+    if reverse:
+        raw = 100 - raw
+    return clamp(raw)
+
+
+LegacyCampaignContext = CampaignContext
+LegacyKeywordPlan = KeywordPlan
+LegacyRecommendationPlan = RecommendationPlan
+
+__all__ = [
+    "STATUS_ACTIVE",
+    "STATUS_PAUSED",
+    "SEARCH_RULE_NAME",
+    "RECOMMENDATION_RULE_NAME",
+    "DEFAULT_RULES",
+    "CampaignContext",
+    "KeywordPlan",
+    "RecommendationPlan",
+    "LegacyCampaignContext",
+    "LegacyKeywordPlan",
+    "LegacyRecommendationPlan",
+    "deep_merge",
+    "bid_rules",
+    "enabled_campaigns",
+    "selected_campaigns",
+    "today_string",
+    "rub_from_kopecks",
+    "bid_buffer",
+    "round_to_5",
+    "ceil_to_5",
+    "floor_to_5",
+    "pct",
+    "div",
+    "percentile",
+    "clamp",
+    "normalized",
+]

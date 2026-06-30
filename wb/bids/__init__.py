@@ -1,0 +1,1 @@
+"""Bid automation package skeleton."""

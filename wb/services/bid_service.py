@@ -1,0 +1,85 @@
+"""Bid service orchestration.
+
+This layer is the stable business entrypoint for web/api/jobs. It preserves the
+current bid monitor behavior while keeping CLI concerns in `wb.bids`.
+"""
+
+from datetime import datetime
+from pathlib import Path
+import sqlite3
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from wb.bids.bid_actions import apply_keyword_plans, apply_recommendation_plan
+from wb.bids.bid_api import campaign_contexts
+from wb.bids.bid_models import (
+    RECOMMENDATION_RULE_NAME,
+    SEARCH_RULE_NAME,
+    STATUS_ACTIVE,
+    STATUS_PAUSED,
+    bid_rules,
+    today_string,
+)
+from wb.bids.recommendation_bid_rules import log_recommendation_plan, recommendation_plan_for_context
+from wb.bids.search_keyword_bid_rules import keyword_plans_for_context, log_keyword_plans
+from wb.storage.bid_sqlite_store import log_bid_check
+
+
+def run_bid_check_once(
+    config: dict[str, Any],
+    token: str,
+    root: Path,
+    db: sqlite3.Connection,
+    selected_ids: set[int],
+    apply_changes: bool,
+    run_search: bool,
+    run_recommendations: bool,
+) -> None:
+    rules = bid_rules(config)
+    timezone = ZoneInfo(config.get("timezone", "Europe/Moscow"))
+    now = datetime.now(timezone)
+    day = today_string(timezone)
+    contexts = campaign_contexts(config, token, selected_ids)
+    if apply_changes and not selected_ids and not config.get("bid_automation", {}).get("allow_apply_all_campaigns", False):
+        raise SystemExit("--apply requires --campaign-id unless bid_automation.allow_apply_all_campaigns=true")
+
+    for ctx in contexts:
+        if ctx.status not in {STATUS_ACTIVE, STATUS_PAUSED}:
+            continue
+        if run_search and (ctx.advert.get("settings") or {}).get("placements", {}).get("search"):
+            try:
+                plans = keyword_plans_for_context(token, ctx, rules, db, now, day)
+                log_keyword_plans(db, plans, now, day, apply_changes)
+                if apply_changes:
+                    apply_keyword_plans(db, token, ctx, plans, rules, now, day)
+                change_count = len([plan for plan in plans if plan.decision == "change"])
+                print(f"{ctx.campaign_id}/{ctx.nm_id}: search checked, changes={change_count}, apply={apply_changes}")
+            except Exception as exc:
+                log_bid_check(
+                    db,
+                    {
+                        "checked_at": now.isoformat(timespec="seconds"),
+                        "date": day,
+                        "rule_name": SEARCH_RULE_NAME,
+                        "campaign_id": ctx.campaign_id,
+                        "campaign_name": ctx.api_name or ctx.configured_name,
+                        "nm_id": ctx.nm_id,
+                        "placement": "search",
+                        "decision": "error",
+                        "reason": str(exc),
+                        "dry_run": str(not apply_changes).lower(),
+                    },
+                )
+                print(f"{ctx.campaign_id}/{ctx.nm_id}: search error: {exc}")
+
+        if run_recommendations and (ctx.advert.get("settings") or {}).get("placements", {}).get("recommendations"):
+            plan = recommendation_plan_for_context(token, ctx, rules, db, now, day)
+            log_recommendation_plan(db, plan, now, day, apply_changes)
+            if apply_changes:
+                apply_recommendation_plan(db, token, plan, rules, now, day)
+            print(f"{ctx.campaign_id}/{ctx.nm_id}: recommendations {plan.decision}, apply={apply_changes}")
+
+
+check_once = run_bid_check_once
+
+__all__ = ["run_bid_check_once", "check_once"]
