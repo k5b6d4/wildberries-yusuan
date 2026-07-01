@@ -20,6 +20,10 @@ REQUIRED_RULE_KEYS = {
     "spend_share_lt_pct",
     "no_order_spend_plus_topup_lt",
     "recent_action_cooldown_seconds",
+    "campaign_20m_topup_window_seconds",
+    "campaign_20m_topup_count_limit",
+    "campaign_1h_topup_window_seconds",
+    "campaign_1h_topup_count_limit",
     "dedupe_same_sku_by_spend",
     "account_daily_topup_limit",
     "campaign_daily_topup_limit",
@@ -105,6 +109,10 @@ def validate_rules(rules: dict[str, Any]) -> None:
     _positive_number(rules["spend_share_lt_pct"], "rules.spend_share_lt_pct")
     _positive_number(rules["no_order_spend_plus_topup_lt"], "rules.no_order_spend_plus_topup_lt")
     _positive_int(rules["recent_action_cooldown_seconds"], "rules.recent_action_cooldown_seconds", allow_zero=True)
+    _positive_int(rules["campaign_20m_topup_window_seconds"], "rules.campaign_20m_topup_window_seconds")
+    _positive_int(rules["campaign_20m_topup_count_limit"], "rules.campaign_20m_topup_count_limit", allow_zero=True)
+    _positive_int(rules["campaign_1h_topup_window_seconds"], "rules.campaign_1h_topup_window_seconds")
+    _positive_int(rules["campaign_1h_topup_count_limit"], "rules.campaign_1h_topup_count_limit", allow_zero=True)
     _require(isinstance(rules["dedupe_same_sku_by_spend"], bool), "rules.dedupe_same_sku_by_spend must be boolean")
     _positive_number(rules["account_daily_topup_limit"], "rules.account_daily_topup_limit", allow_zero=True)
     _positive_number(rules["campaign_daily_topup_limit"], "rules.campaign_daily_topup_limit", allow_zero=True)

@@ -29,9 +29,11 @@ from wb.budget.budget_rules import (
 from wb.core.runtime import write_heartbeat
 from wb.core.wb_api_client import get_adverts, get_budget, get_stats, get_stock_by_nm
 from wb.storage.sqlite_store import (
+    campaign_topup_attempt_count,
     daily_topup_usage,
     log_action,
     log_check,
+    log_system_event,
     recent_topup_exists,
 )
 
@@ -97,6 +99,18 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                     now,
                 )
                 usage = daily_topup_usage(db, today, campaign_id)
+                usage["campaign_20m_topup_count"] = campaign_topup_attempt_count(
+                    db,
+                    campaign_id,
+                    int(rules.get("campaign_20m_topup_window_seconds", 1200)),
+                    now,
+                )
+                usage["campaign_1h_topup_count"] = campaign_topup_attempt_count(
+                    db,
+                    campaign_id,
+                    int(rules.get("campaign_1h_topup_window_seconds", 3600)),
+                    now,
+                )
                 auto_start_zero_budget = bool(item.get("auto_start_zero_budget", False))
                 decision = decide(
                     status,
@@ -134,6 +148,13 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                 "dry_run": str(dry_run).lower(),
             }
             log_check(db, checks_log, daily_history_log, check_row)
+            if isinstance(budget_total, (int, float)) and budget_total < 0:
+                log_system_event(
+                    db,
+                    checked_at,
+                    "warning",
+                    f"budget_negative: campaign_id={campaign_id} budget_total={budget_total}",
+                )
 
             if not decision.should_topup:
                 print(f"{campaign_id}: skip ({decision.reason})")
@@ -158,6 +179,22 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
             # Re-read budget immediately before charging to avoid duplicate top-ups.
             fresh_budget = get_budget(token, campaign_id)
             fresh_total = fresh_budget.get("total") if isinstance(fresh_budget, dict) else None
+            if not isinstance(fresh_total, (int, float)):
+                log_action(db, actions_log, {**action_base, "success": "false", "message": "fresh_budget_unreadable"})
+                print(f"{campaign_id}: skip, fresh budget unreadable")
+                write_heartbeat(root, datetime.now(timezone))
+                continue
+            if fresh_total < 0:
+                log_action(db, actions_log, {**action_base, "success": "false", "message": "fresh_budget_negative"})
+                log_system_event(
+                    db,
+                    datetime.now(timezone).isoformat(timespec="seconds"),
+                    "warning",
+                    f"fresh_budget_negative: campaign_id={campaign_id} budget_total={fresh_total}",
+                )
+                print(f"{campaign_id}: skip, fresh budget is negative")
+                write_heartbeat(root, datetime.now(timezone))
+                continue
             if status == STATUS_ACTIVE and isinstance(fresh_total, (int, float)) and fresh_total >= float(rules["budget_trigger_lt"]):
                 log_action(db, actions_log, {**action_base, "success": "false", "message": "fresh_budget_no_longer_low"})
                 print(f"{campaign_id}: skip, budget recovered before topup")
@@ -166,11 +203,6 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
             if status == STATUS_PAUSED and fresh_total != 0:
                 log_action(db, actions_log, {**action_base, "success": "false", "message": "fresh_budget_no_longer_zero"})
                 print(f"{campaign_id}: skip, paused budget is no longer zero")
-                write_heartbeat(root, datetime.now(timezone))
-                continue
-            if not isinstance(fresh_total, (int, float)):
-                log_action(db, actions_log, {**action_base, "success": "false", "message": "fresh_budget_unreadable"})
-                print(f"{campaign_id}: skip, fresh budget unreadable")
                 write_heartbeat(root, datetime.now(timezone))
                 continue
 

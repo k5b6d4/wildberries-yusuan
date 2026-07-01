@@ -152,6 +152,8 @@ def decide(
 
     if budget_total is None:
         blockers.append("budget_unreadable")
+    elif budget_total < 0:
+        blockers.append("budget_negative")
 
     if recent_action:
         blockers.append("recent_topup_cooldown")
@@ -165,6 +167,22 @@ def decide(
     count_limit = rules.get("campaign_daily_topup_count_limit")
     if count_limit is not None and float(count_limit) > 0 and usage["campaign_count"] + 1 > float(count_limit):
         blockers.append("campaign_daily_topup_count_limit")
+
+    twenty_minute_count_limit = rules.get("campaign_20m_topup_count_limit")
+    if (
+        twenty_minute_count_limit is not None
+        and float(twenty_minute_count_limit) > 0
+        and usage.get("campaign_20m_topup_count", 0) + 1 > float(twenty_minute_count_limit)
+    ):
+        blockers.append("campaign_20m_topup_count_limit")
+
+    hourly_count_limit = rules.get("campaign_1h_topup_count_limit")
+    if (
+        hourly_count_limit is not None
+        and float(hourly_count_limit) > 0
+        and usage.get("campaign_1h_topup_count", 0) + 1 > float(hourly_count_limit)
+    ):
+        blockers.append("campaign_1h_topup_count_limit")
 
     base_ok = stock_ok and performance_ok and budget_total is not None and not recent_action and not blockers
     if not base_ok:

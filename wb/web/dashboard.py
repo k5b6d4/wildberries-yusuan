@@ -143,16 +143,20 @@ const reasonText = value => {
     spend_share_too_high: '付费占比过高',
     no_order_spend_limit: '无订单消耗接近上限',
     budget_unreadable: '预算读取失败',
+    budget_negative: '预算接口返回负数，已熔断',
     recent_topup_cooldown: '刚充值过，冷却中',
     account_daily_topup_limit: '超过账户每日充值上限',
     campaign_daily_topup_limit: '超过单计划每日充值上限',
     campaign_daily_topup_count_limit: '超过单计划每日充值次数',
+    campaign_20m_topup_count_limit: '20分钟内已充值过',
+    campaign_1h_topup_count_limit: '1小时内充值次数已达上限',
     budget_not_low: '余额未低于触发线',
     paused_budget_positive: '暂停但仍有预算',
     auto_start_zero_budget_not_allowed: '未允许预算0暂停后自动启动',
     fresh_budget_no_longer_low: '充值前复查余额已恢复',
     fresh_budget_no_longer_zero: '充值前复查预算不再为0',
-    fresh_budget_unreadable: '充值前预算读取失败'
+    fresh_budget_unreadable: '充值前预算读取失败',
+    fresh_budget_negative: '充值前复查预算为负数，已跳过'
   };
   return String(value).split('|').map(part => {
     const [key, rest] = part.split('=', 2);

@@ -182,15 +182,18 @@ web/
 
 Use these documents as the project memory layout:
 
+- `docs/ARCHITECTURE.md`: target runtime layers, package responsibilities, compatibility policy, and migration snapshot.
+- `docs/MIGRATION_PLAN.md`: phased migration plan, hard limits, completed phases, and remaining architecture work.
+- `docs/ACTION_AUDIT_DESIGN.md`: action queue, audit fields, approval policy, and write-safety boundaries.
+- `docs/DATA_SOURCES.md`: exact endpoint inventory, payload notes, authentication requirements, and data ownership.
 - `docs/CURRENT_CONTEXT.md`: current repository state, latest operational decisions, and temporary context.
 - `docs/WB_PROMOTION_RULES.md`: WB official promotion behavior, source links, stable API conclusions, and constraints from WB docs.
 - `docs/BID_AUTOMATION_RULES.md`: project-owned bid scoring, bid action rules, cooldowns, and execution guardrails.
 - `docs/PROJECT_AREAS.md`: business-area classification and future module boundaries.
-- `docs/PROJECT_CONTEXT.md`: broader historical project context; keep as long-form background unless later consolidated.
 
-Future split when needed:
+Current supporting documents:
 
-- `docs/BUDGET_AUTOMATION_RULES.md`: budget top-up and campaign start rules.
+- Budget top-up and campaign start rules are currently covered by `README.md`, `docs/CURRENT_CONTEXT.md`, and the budget sections of `docs/WB_PROMOTION_RULES.md`; split them into a dedicated document only if that file is created later.
 - `docs/DATA_SOURCES.md`: exact endpoint inventory, payload notes, and authentication requirements.
 
 ## Implementation Policy

@@ -1,7 +1,12 @@
 import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
 
 from wb.budget.budget_models import STATUS_ACTIVE, STATUS_PAUSED
 from wb.budget.budget_rules import decide
+from wb.storage.sqlite_store import campaign_topup_attempt_count, init_db, log_action
 
 
 class BudgetRuleTests(unittest.TestCase):
@@ -13,6 +18,8 @@ class BudgetRuleTests(unittest.TestCase):
             "stock_skip_prefixes": ["RDYJ"],
             "spend_share_lt_pct": 25,
             "no_order_spend_plus_topup_lt": 2200,
+            "campaign_20m_topup_count_limit": 1,
+            "campaign_1h_topup_count_limit": 2,
             "account_daily_topup_limit": 100000,
             "campaign_daily_topup_limit": 30000,
             "campaign_daily_topup_count_limit": 30,
@@ -22,6 +29,8 @@ class BudgetRuleTests(unittest.TestCase):
             "account_count": 0,
             "campaign_amount": 0,
             "campaign_count": 0,
+            "campaign_20m_topup_count": 0,
+            "campaign_1h_topup_count": 0,
         }
 
     def test_active_low_budget_tops_up_without_start(self) -> None:
@@ -76,6 +85,101 @@ class BudgetRuleTests(unittest.TestCase):
 
         self.assertFalse(decision.should_topup)
         self.assertIn("recent_topup_cooldown", decision.blockers)
+
+    def test_negative_budget_blocks_topup_and_start(self) -> None:
+        for status in (STATUS_ACTIVE, STATUS_PAUSED):
+            decision = decide(
+                status,
+                -1,
+                30,
+                ["SKU-1"],
+                10,
+                100,
+                self.rules,
+                False,
+                self.usage,
+                True,
+            )
+
+            self.assertFalse(decision.should_topup)
+            self.assertFalse(decision.should_start)
+            self.assertIn("budget_negative", decision.blockers)
+
+    def test_20_minute_topup_limit_blocks_recharge(self) -> None:
+        usage = dict(self.usage)
+        usage["campaign_20m_topup_count"] = 1
+
+        decision = decide(
+            STATUS_ACTIVE,
+            100,
+            30,
+            ["SKU-1"],
+            10,
+            100,
+            self.rules,
+            False,
+            usage,
+            False,
+        )
+
+        self.assertFalse(decision.should_topup)
+        self.assertIn("campaign_20m_topup_count_limit", decision.blockers)
+
+    def test_1_hour_topup_limit_blocks_recharge(self) -> None:
+        usage = dict(self.usage)
+        usage["campaign_1h_topup_count"] = 2
+
+        decision = decide(
+            STATUS_ACTIVE,
+            100,
+            30,
+            ["SKU-1"],
+            10,
+            100,
+            self.rules,
+            False,
+            usage,
+            False,
+        )
+
+        self.assertFalse(decision.should_topup)
+        self.assertIn("campaign_1h_topup_count_limit", decision.blockers)
+
+    def test_topup_attempt_count_includes_real_attempts_only(self) -> None:
+        timezone = ZoneInfo("Europe/Moscow")
+        now = datetime(2026, 6, 30, 12, 0, tzinfo=timezone)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = init_db(root)
+            actions_log = root / "logs" / "actions.csv"
+            base = {
+                "action_date": "2026-06-30",
+                "campaign_id": 100,
+                "campaign_name": "test",
+                "action": "topup",
+                "amount": 1000,
+                "dry_run": "false",
+            }
+            rows = [
+                (now - timedelta(minutes=5), "true", '{"deposit_result": {"total": 1000}}'),
+                (now - timedelta(minutes=10), "false", '{"deposit_result": {"total": 140}, "after_budget_total": -1}'),
+                (now - timedelta(minutes=15), "false", "fresh_budget_no_longer_low"),
+                (now - timedelta(minutes=25), "true", '{"deposit_result": {"total": 1000}}'),
+            ]
+            for checked_at, success, message in rows:
+                log_action(
+                    db,
+                    actions_log,
+                    {
+                        **base,
+                        "checked_at": checked_at.isoformat(timespec="seconds"),
+                        "success": success,
+                        "message": message,
+                    },
+                )
+
+            self.assertEqual(campaign_topup_attempt_count(db, 100, 1200, now), 2)
+            db.close()
 
 
 if __name__ == "__main__":

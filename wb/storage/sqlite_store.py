@@ -169,6 +169,26 @@ def recent_topup_exists(db: sqlite3.Connection, campaign_id: int, cooldown_secon
     return row is not None
 
 
+def campaign_topup_attempt_count(db: sqlite3.Connection, campaign_id: int, window_seconds: int, now: datetime) -> float:
+    cutoff = (now - timedelta(seconds=window_seconds)).isoformat(timespec="seconds")
+    row = db.execute(
+        """
+        SELECT COUNT(*)
+        FROM actions
+        WHERE campaign_id = ?
+          AND action = 'topup'
+          AND dry_run = 'false'
+          AND checked_at >= ?
+          AND (
+            success = 'true'
+            OR message LIKE '{"deposit_result"%'
+          )
+        """,
+        (campaign_id, cutoff),
+    ).fetchone()
+    return float(row[0] or 0)
+
+
 def daily_topup_usage(db: sqlite3.Connection, day: str, campaign_id: int) -> dict[str, float]:
     account = db.execute(
         """
@@ -214,6 +234,7 @@ __all__ = [
     "log_action",
     "log_system_event",
     "recent_topup_exists",
+    "campaign_topup_attempt_count",
     "daily_topup_usage",
     "legacy_init_budget_db",
     "legacy_log_check",

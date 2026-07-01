@@ -5,7 +5,14 @@
 项目架构、业务规则和历史决策整理见：
 
 ```text
-docs/PROJECT_CONTEXT.md
+docs/ARCHITECTURE.md
+docs/CURRENT_CONTEXT.md
+docs/MIGRATION_PLAN.md
+docs/ACTION_AUDIT_DESIGN.md
+docs/DATA_SOURCES.md
+docs/WB_PROMOTION_RULES.md
+docs/BID_AUTOMATION_RULES.md
+docs/PROJECT_AREAS.md
 ```
 
 ## 当前规则
