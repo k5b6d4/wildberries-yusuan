@@ -56,13 +56,16 @@ from wb.bids.recommendation_bid_rules import (
     recommendation_plan_for_context,
 )
 from wb.bids.search_keyword_bid_rules import (
+    assess_bid_effect,
     base_recommendations,
     grade_target,
     keyword_plans_for_context,
     log_keyword_plans,
     rec_value,
+    score_bid_effect,
     score_keywords,
     should_disable_keyword,
+    target_from_recommendation,
 )
 from wb.core.config_loader import load_config
 from wb.core.process_lock import SingleInstanceLock
@@ -91,6 +94,7 @@ __all__ = [
     "SingleInstanceLock",
     "apply_keyword_plans",
     "apply_recommendation_plan",
+    "assess_bid_effect",
     "base_recommendations",
     "bid_buffer",
     "bid_rules",
@@ -132,11 +136,13 @@ __all__ = [
     "round_to_5",
     "rub_from_kopecks",
     "score_keywords",
+    "score_bid_effect",
     "selected_campaigns",
     "set_keyword_bids",
     "set_keyword_minus",
     "set_recommendation_bid",
     "should_disable_keyword",
+    "target_from_recommendation",
     "today_string",
     "verify_keyword_bids",
     "verify_keyword_disabled",

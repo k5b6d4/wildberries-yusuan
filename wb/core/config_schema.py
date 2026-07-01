@@ -45,9 +45,18 @@ REQUIRED_BID_KEYS = {
     "keyword_daily_change_limit",
     "keyword_early_adjustment_min_delta",
     "keyword_early_adjustment_min_pct",
-    "keyword_max_increase_per_run",
     "keyword_min_delta_to_change",
     "keyword_write_delay_seconds",
+    "keyword_b_r76_min_score",
+    "keyword_c_r61_min_score",
+    "keyword_effect_enabled",
+    "keyword_effect_min_hours",
+    "keyword_effect_lockout_hours",
+    "keyword_effect_min_clicks",
+    "keyword_effect_a_r76_min_clicks",
+    "keyword_effect_b_r76_min_clicks",
+    "keyword_effect_c_r61_min_clicks",
+    "keyword_effect_d_r50_min_clicks",
     "keyword_disable_enabled",
     "keyword_disable_min_views",
     "keyword_disable_min_clicks",
@@ -143,9 +152,18 @@ def validate_bid_automation(bid_automation: dict[str, Any]) -> None:
     _positive_int(bid_automation["keyword_daily_change_limit"], "bid_automation.keyword_daily_change_limit", allow_zero=True)
     _positive_number(bid_automation["keyword_early_adjustment_min_delta"], "bid_automation.keyword_early_adjustment_min_delta", allow_zero=True)
     _positive_number(bid_automation["keyword_early_adjustment_min_pct"], "bid_automation.keyword_early_adjustment_min_pct", allow_zero=True)
-    _positive_number(bid_automation["keyword_max_increase_per_run"], "bid_automation.keyword_max_increase_per_run", allow_zero=True)
     _positive_number(bid_automation["keyword_min_delta_to_change"], "bid_automation.keyword_min_delta_to_change", allow_zero=True)
     _positive_number(bid_automation["keyword_write_delay_seconds"], "bid_automation.keyword_write_delay_seconds", allow_zero=True)
+    _positive_number(bid_automation["keyword_b_r76_min_score"], "bid_automation.keyword_b_r76_min_score", allow_zero=True)
+    _positive_number(bid_automation["keyword_c_r61_min_score"], "bid_automation.keyword_c_r61_min_score", allow_zero=True)
+    _require(isinstance(bid_automation["keyword_effect_enabled"], bool), "bid_automation.keyword_effect_enabled must be boolean")
+    _positive_number(bid_automation["keyword_effect_min_hours"], "bid_automation.keyword_effect_min_hours", allow_zero=True)
+    _positive_number(bid_automation["keyword_effect_lockout_hours"], "bid_automation.keyword_effect_lockout_hours", allow_zero=True)
+    _positive_int(bid_automation["keyword_effect_min_clicks"], "bid_automation.keyword_effect_min_clicks", allow_zero=True)
+    _positive_int(bid_automation["keyword_effect_a_r76_min_clicks"], "bid_automation.keyword_effect_a_r76_min_clicks", allow_zero=True)
+    _positive_int(bid_automation["keyword_effect_b_r76_min_clicks"], "bid_automation.keyword_effect_b_r76_min_clicks", allow_zero=True)
+    _positive_int(bid_automation["keyword_effect_c_r61_min_clicks"], "bid_automation.keyword_effect_c_r61_min_clicks", allow_zero=True)
+    _positive_int(bid_automation["keyword_effect_d_r50_min_clicks"], "bid_automation.keyword_effect_d_r50_min_clicks", allow_zero=True)
     _require(isinstance(bid_automation["keyword_disable_enabled"], bool), "bid_automation.keyword_disable_enabled must be boolean")
     _positive_int(bid_automation["keyword_disable_min_views"], "bid_automation.keyword_disable_min_views", allow_zero=True)
     _positive_int(bid_automation["keyword_disable_min_clicks"], "bid_automation.keyword_disable_min_clicks", allow_zero=True)

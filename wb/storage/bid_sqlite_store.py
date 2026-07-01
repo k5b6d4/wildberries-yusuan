@@ -5,7 +5,7 @@ from typing import Any
 import sqlite3
 from pathlib import Path
 
-from wb.bids.bid_models import RECOMMENDATION_RULE_NAME
+from wb.bids.bid_models import RECOMMENDATION_RULE_NAME, SEARCH_RULE_NAME
 
 
 def init_bid_db(root: Path) -> sqlite3.Connection:
@@ -190,6 +190,58 @@ def daily_bid_action_count(
     return int(row[0] or 0)
 
 
+def last_keyword_bid_action(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    norm_query: str,
+) -> sqlite3.Row | None:
+    db.row_factory = sqlite3.Row
+    return db.execute(
+        """
+        SELECT *
+        FROM bid_actions
+        WHERE rule_name = ?
+          AND campaign_id = ?
+          AND nm_id = ?
+          AND placement = 'search'
+          AND norm_query = ?
+          AND action = 'set_keyword_bid'
+          AND success = 'true'
+          AND dry_run = 'false'
+        ORDER BY checked_at DESC, id DESC
+        LIMIT 1
+        """,
+        (SEARCH_RULE_NAME, campaign_id, nm_id, norm_query),
+    ).fetchone()
+
+
+def keyword_bid_check_at(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    norm_query: str,
+    checked_at: str,
+) -> sqlite3.Row | None:
+    db.row_factory = sqlite3.Row
+    return db.execute(
+        """
+        SELECT *
+        FROM bid_checks
+        WHERE rule_name = ?
+          AND campaign_id = ?
+          AND nm_id = ?
+          AND placement = 'search'
+          AND norm_query = ?
+          AND checked_at = ?
+          AND dry_run = 'false'
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (SEARCH_RULE_NAME, campaign_id, nm_id, norm_query, checked_at),
+    ).fetchone()
+
+
 def last_recommendation_action(
     db: sqlite3.Connection,
     campaign_id: int,
@@ -219,5 +271,7 @@ __all__ = [
     "log_bid_action",
     "recent_bid_action",
     "daily_bid_action_count",
+    "last_keyword_bid_action",
+    "keyword_bid_check_at",
     "last_recommendation_action",
 ]

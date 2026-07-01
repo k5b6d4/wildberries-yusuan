@@ -121,13 +121,13 @@ E: score < 30
   - If an A keyword has no orders for 7 days but still has strong cart adds, downgrade to B instead of disabling.
   - If an A keyword has no orders for 14 days and cart-add quality declines, downgrade to C or D.
 - B keep:
-  - Strong B: if recent 7-day orders exist, or historical orders are at least 3 and cart-add rate is above this campaign's median, use keyword `R76 + buffer`.
+  - Strong B: use keyword `R76 + buffer` only when score is at least `70` and the keyword has order proof, meaning recent 7-day orders exist or historical orders are at least 3.
   - Ordinary B: use keyword `R61 + buffer`.
-  - Cost-heavy B: if CPC or CPA is poor, use keyword `R61 + buffer` even if historical orders exist.
+  - Cost-heavy or sub-70 B: use keyword `R61 + buffer` even if some historical order signal exists.
   - Do not apply `R76 + buffer` to all B keywords by default.
 - C observe:
   - Keep for more data.
-  - If cart-add signal exists, use keyword `R61 + buffer`.
+  - If score is at least `55` and cart-add signal exists, use keyword `R61 + buffer`.
   - Otherwise use keyword `R50 + buffer`.
   - If it reaches 20-30 additional clicks with no cart adds or orders, downgrade to D.
 - D lower:
@@ -179,6 +179,48 @@ Examples:
 
 The buffer should not be used to rescue weak keywords. It is a stability margin around the chosen grade-based target.
 
+### Post-Change Effect Score
+
+Base keyword score and post-change effect score are separate:
+
+- Base keyword score decides whether the keyword is A/B/C/D/E.
+- Post-change effect score decides whether the current bid band is worth keeping after a real bid write.
+
+Every successful keyword bid write is later evaluated against the keyword metrics captured at the action time. The next checks compute post-action incremental metrics:
+
+```text
+post views
+post clicks
+post cart adds
+post orders
+post spend
+post CTR
+post cart-add rate
+post order conversion rate
+post CPC
+```
+
+Default evaluation starts after `24` hours and at least `10` post-action clicks. Low-sample rows are logged as observation only.
+
+Effect score starts from 50 and is adjusted by post-action orders, cart adds, wasted clicks, CPC deterioration, and conversion deterioration versus the action-time baseline.
+
+Grade-specific follow-up rules:
+
+- A after R76:
+  - If R76 brings clicks/spend but no orders and weak cart adds, downshift to `R61 + buffer` even if the base score is still A.
+  - After an effect downshift, do not immediately chase R76 again during the lockout window.
+- B after R76:
+  - If R76 does not produce orders after enough clicks, downshift to `R61 + buffer`.
+  - B should not keep R76 only because historical base score remains B.
+- C after R61:
+  - If R61 does not produce cart adds or orders after enough clicks, downshift to `R50 + buffer`.
+- D after R50:
+  - If R50 still spends clicks without cart adds/orders, keep it under waste watch; do not test R61/R76 from D directly.
+- E:
+  - Use the conservative disable rule. Effect score is used only as additional evidence, not as a reason to raise bids.
+
+Effect evaluation is logged into `bid_checks.stats_json.bid_effect` and into the following real action message when it causes a downshift or lockout.
+
 ### Search-Level Recommendations
 
 Search-level `competitiveBid` and `leadersBid` are campaign-level environment signals. They do not replace keyword-level `R50/R61/R76`.
@@ -187,7 +229,7 @@ Search-level `competitiveBid` and `leadersBid` are campaign-level environment si
   - Do not hard-cap by search-level `leadersBid`.
   - Use keyword `R76 + buffer` unless the keyword has recently deteriorated.
 - Strong B keywords:
-  - May use keyword `R76 + buffer`, but with single-change and daily-change limits.
+  - May use keyword `R76 + buffer` only under the strict score and order-proof condition.
 - Ordinary or cost-heavy B keywords:
   - Prefer keyword `R61 + buffer`.
 - C keywords:
@@ -208,6 +250,7 @@ When keyword recommendations are missing:
 - Monitor recommendations and scores every 30 minutes.
 - Default keyword bid cooldown: 90 minutes per campaign/nm/keyword.
 - In cooldown, record recommendation changes but do not follow every fluctuation.
+- There is no per-run upward or downward RUB cap. Once a keyword passes the score, sample, cooldown, and daily-limit gates, its target is written directly to the selected real-time keyword recommendation band plus buffer.
 - Early adjustment is allowed only when the new target differs from the current bid by at least 20% and at least 200 RUB, and the action direction matches the keyword grade:
   - A/B: early upward adjustment allowed only for strong keywords.
   - D/E: early downward adjustment allowed; do not early chase upward movement.

@@ -18,13 +18,18 @@ from wb.bids.bid_models import (
     bid_buffer,
     ceil_to_5,
     div,
-    floor_to_5,
     normalized,
     pct,
     percentile,
     rub_from_kopecks,
 )
-from wb.storage.bid_sqlite_store import daily_bid_action_count, log_bid_check, recent_bid_action
+from wb.storage.bid_sqlite_store import (
+    daily_bid_action_count,
+    keyword_bid_check_at,
+    last_keyword_bid_action,
+    log_bid_check,
+    recent_bid_action,
+)
 
 
 def score_keywords(
@@ -143,6 +148,19 @@ def base_recommendations(base: dict[str, Any]) -> tuple[float | None, float | No
     return competitive, leader, top2
 
 
+def target_from_recommendation(value: float | None, rules: dict[str, Any]) -> tuple[int | None, list[str]]:
+    if value is None:
+        return None, []
+    reason: list[str] = []
+    buffer = bid_buffer(value) or 0
+    target = ceil_to_5(value + buffer)
+    if target < int(rules["keyword_min_bid"]):
+        target = int(rules["keyword_min_bid"])
+        reason.append("min_bid_floor")
+    reason.append("direct_recommendation")
+    return int(target), reason
+
+
 def grade_target(
     score_row: dict[str, Any],
     rec: dict[str, Any],
@@ -168,10 +186,10 @@ def grade_target(
             band = "search_leader"
             reason.append("fallback_search_leader")
     elif grade == "B":
+        has_order_proof = score_row["recent_orders"] > 0 or score_row["orders"] >= 3
         strong_b = (
-            score_row["recent_orders"] > 0
-            or (score_row["orders"] >= 3 and score_row["atb_rate"] >= (score_row.get("campaign_atb_median") or 0))
-            or score_row["score"] >= 65
+            score_row["score"] >= float(rules["keyword_b_r76_min_score"])
+            and has_order_proof
         )
         if strong_b:
             base_value = r76
@@ -186,7 +204,8 @@ def grade_target(
             band = "search_fallback"
             reason.append("fallback_search_level")
     elif grade == "C":
-        if score_row["atbs"] >= 3 or score_row["recent_atbs"] >= 1:
+        cart_signal = score_row["atbs"] >= 3 or score_row["recent_atbs"] >= 1
+        if score_row["score"] >= float(rules["keyword_c_r61_min_score"]) and cart_signal:
             base_value = r61
             band = "R61"
             reason.append("C_observe_cart_add")
@@ -219,15 +238,8 @@ def grade_target(
             "reason": "|".join(reason + ["missing_target"]),
         }
 
-    buffer = bid_buffer(base_value) or 0
-    target = ceil_to_5(base_value + buffer)
-    if target < int(rules["keyword_min_bid"]):
-        target = int(rules["keyword_min_bid"])
-        reason.append("min_bid_floor")
-    max_increase = float(rules["keyword_max_increase_per_run"])
-    if current_bid is not None and target > current_bid + max_increase:
-        target = floor_to_5(current_bid + max_increase)
-        reason.append(f"max_increase_{int(max_increase)}")
+    target, target_reason = target_from_recommendation(base_value, rules)
+    reason.extend(target_reason)
 
     return int(target), {
         "r50": r50,
@@ -253,6 +265,207 @@ def should_disable_keyword(score_row: dict[str, Any], rules: dict[str, Any]) -> 
         and score_row["recent_atbs"] == 0
         and score_row["recent_orders"] == 0
     )
+
+
+def row_value(row: Any, key: str, default: Any = None) -> Any:
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def parse_json_object(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        payload = json.loads(str(raw))
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def metrics_from_check(row: Any) -> dict[str, Any]:
+    payload = parse_json_object(row_value(row, "stats_json"))
+    metrics = payload.get("metrics") or {}
+    return metrics if isinstance(metrics, dict) else {}
+
+
+def target_band_from_check(row: Any) -> str | None:
+    payload = parse_json_object(row_value(row, "stats_json"))
+    band = payload.get("target_band")
+    return str(band) if band else None
+
+
+def metric_number(metrics: dict[str, Any], key: str) -> float:
+    value = metrics.get(key)
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+def metric_delta(current: dict[str, Any], before: dict[str, Any]) -> dict[str, Any]:
+    clicks = max(0.0, metric_number(current, "clicks") - metric_number(before, "clicks"))
+    views = max(0.0, metric_number(current, "views") - metric_number(before, "views"))
+    atbs = max(0.0, metric_number(current, "atbs") - metric_number(before, "atbs"))
+    orders = max(0.0, metric_number(current, "orders") - metric_number(before, "orders"))
+    shks = max(0.0, metric_number(current, "shks") - metric_number(before, "shks"))
+    spend = max(0.0, metric_number(current, "spend") - metric_number(before, "spend"))
+    return {
+        "views": int(views),
+        "clicks": int(clicks),
+        "atbs": int(atbs),
+        "orders": int(orders),
+        "shks": int(shks),
+        "spend": round(spend, 2),
+        "ctr": pct(clicks, views),
+        "atb_rate": pct(atbs, clicks),
+        "order_cr": pct(orders, clicks),
+        "cpc": div(spend, clicks),
+    }
+
+
+def parse_action_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def score_bid_effect(post_metrics: dict[str, Any], action_metrics: dict[str, Any]) -> float:
+    clicks = metric_number(post_metrics, "clicks")
+    atbs = metric_number(post_metrics, "atbs")
+    orders = metric_number(post_metrics, "orders")
+    cpc = post_metrics.get("cpc")
+    base_cpc = action_metrics.get("cpc")
+    score = 50.0
+    score += min(35.0, orders * 18)
+    score += min(25.0, atbs * 6)
+    if clicks >= 10 and orders == 0:
+        score -= 15
+    if clicks >= 10 and atbs == 0:
+        score -= 20
+    base_order_cr = metric_number(action_metrics, "order_cr")
+    base_atb_rate = metric_number(action_metrics, "atb_rate")
+    if clicks >= 10 and orders == 0 and base_order_cr >= 2:
+        score -= 10
+    if clicks >= 10 and base_atb_rate > 0 and metric_number(post_metrics, "atb_rate") < base_atb_rate * 0.5:
+        score -= 10
+    if (
+        isinstance(cpc, (int, float))
+        and isinstance(base_cpc, (int, float))
+        and base_cpc > 0
+        and cpc > base_cpc * 1.3
+        and orders == 0
+    ):
+        score -= 10
+    return round(max(0.0, min(100.0, score)), 1)
+
+
+def assess_bid_effect(
+    last_action: Any,
+    action_metrics: dict[str, Any],
+    action_band: str | None,
+    current_metrics: dict[str, Any],
+    grade: str,
+    current_target_band: str | None,
+    current_bid: float | None,
+    target_bid: int | None,
+    rules: dict[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    if not bool(rules.get("keyword_effect_enabled", False)):
+        return {"status": "disabled"}
+    if last_action is None:
+        return {"status": "no_action_history"}
+
+    action_time = parse_action_time(row_value(last_action, "checked_at"))
+    if action_time is None:
+        return {"status": "missing_action_time"}
+    if action_time.tzinfo is None and now.tzinfo is not None:
+        action_time = action_time.replace(tzinfo=now.tzinfo)
+    hours_since = max(0.0, (now - action_time).total_seconds() / 3600)
+    action_message = parse_json_object(row_value(last_action, "message"))
+    action_reason = str(action_message.get("reason") or "")
+    if (
+        "effect_downshift" in action_reason
+        and current_bid is not None
+        and target_bid is not None
+        and target_bid > current_bid
+        and hours_since < float(rules["keyword_effect_lockout_hours"])
+    ):
+        return {
+            "status": "lockout",
+            "hours_since_action": round(hours_since, 2),
+            "target_band_override": "current",
+            "reason": "effect_lockout_after_downshift",
+            "last_action_id": row_value(last_action, "id"),
+            "last_action_reason": action_reason,
+        }
+
+    if not action_metrics:
+        return {
+            "status": "missing_action_snapshot",
+            "hours_since_action": round(hours_since, 2),
+            "last_action_id": row_value(last_action, "id"),
+        }
+
+    action_band = str(action_message.get("target_band") or action_band or current_target_band or "")
+    post_metrics = metric_delta(current_metrics, action_metrics)
+    effect_score = score_bid_effect(post_metrics, action_metrics)
+    result: dict[str, Any] = {
+        "status": "observing",
+        "score": effect_score,
+        "hours_since_action": round(hours_since, 2),
+        "last_action_id": row_value(last_action, "id"),
+        "last_action_at": row_value(last_action, "checked_at"),
+        "last_previous_bid": row_value(last_action, "previous_bid"),
+        "last_new_bid": row_value(last_action, "new_bid"),
+        "last_action_band": action_band or None,
+        "current_target_band": current_target_band,
+        "post_metrics": post_metrics,
+    }
+    if hours_since < float(rules["keyword_effect_min_hours"]):
+        result["status"] = "pending_window"
+        return result
+    if post_metrics["clicks"] < int(rules["keyword_effect_min_clicks"]):
+        result["status"] = "low_sample"
+        return result
+
+    grade = grade or ""
+    poor_r76 = effect_score < 40 or (post_metrics["orders"] == 0 and post_metrics["atbs"] <= 1)
+    poor_no_order = effect_score < 45 or post_metrics["orders"] == 0
+    poor_no_cart = effect_score < 40 or (post_metrics["orders"] == 0 and post_metrics["atbs"] == 0)
+    if grade == "A" and action_band == "R76" and post_metrics["clicks"] >= int(rules["keyword_effect_a_r76_min_clicks"]) and poor_r76:
+        result.update({"status": "downshift", "target_band_override": "R61", "reason": "effect_downshift_A_R76_to_R61"})
+    elif grade == "B" and action_band == "R76" and post_metrics["clicks"] >= int(rules["keyword_effect_b_r76_min_clicks"]) and poor_no_order:
+        result.update({"status": "downshift", "target_band_override": "R61", "reason": "effect_downshift_B_R76_to_R61"})
+    elif grade == "C" and action_band == "R61" and post_metrics["clicks"] >= int(rules["keyword_effect_c_r61_min_clicks"]) and poor_no_cart:
+        result.update({"status": "downshift", "target_band_override": "R50", "reason": "effect_downshift_C_R61_to_R50"})
+    elif grade == "D" and action_band == "R50" and post_metrics["clicks"] >= int(rules["keyword_effect_d_r50_min_clicks"]) and poor_no_cart:
+        result.update({"status": "waste_watch", "reason": "effect_D_R50_waste_watch"})
+    elif grade == "E" and poor_no_cart:
+        result.update({"status": "disable_watch", "reason": "effect_E_disable_watch"})
+    elif effect_score >= 70 or post_metrics["orders"] > 0:
+        result.update({"status": "effective", "reason": "effect_positive"})
+    else:
+        result.update({"status": "neutral", "reason": "effect_neutral"})
+    return result
+
+
+def target_for_band(band: str, meta: dict[str, Any], rules: dict[str, Any]) -> int | None:
+    value_by_band = {
+        "R50": meta.get("r50"),
+        "R61": meta.get("r61"),
+        "R76": meta.get("r76"),
+    }
+    target, _ = target_from_recommendation(value_by_band.get(band), rules)
+    return target
 
 
 def keyword_plans_for_context(
@@ -292,9 +505,61 @@ def keyword_plans_for_context(
         current_bid = float(bid_row["bid"]) if bid_row and bid_row.get("bid") is not None else ctx.search_bid
         bid_source = "keyword" if bid_row else "search_default"
         target_bid, meta = grade_target(score_row, rec_by_keyword.get(keyword) or {}, base, current_bid, rules)
-        delta = None if target_bid is None or current_bid is None else target_bid - current_bid
         decision = "hold"
         reason = meta["reason"]
+        current_metrics = {k: score_row.get(k) for k in [
+            "views",
+            "clicks",
+            "atbs",
+            "orders",
+            "shks",
+            "spend",
+            "ctr",
+            "atb_rate",
+            "order_cr",
+            "cpc",
+            "recent_clicks",
+            "recent_atbs",
+            "recent_orders",
+            "recent_spend",
+        ]}
+        last_action = last_keyword_bid_action(db, ctx.campaign_id, ctx.nm_id, keyword)
+        action_check = None
+        if last_action is not None:
+            action_check = keyword_bid_check_at(
+                db,
+                ctx.campaign_id,
+                ctx.nm_id,
+                keyword,
+                str(row_value(last_action, "checked_at")),
+            )
+        bid_effect = assess_bid_effect(
+            last_action,
+            metrics_from_check(action_check),
+            target_band_from_check(action_check),
+            current_metrics,
+            score_row["grade"],
+            meta.get("band"),
+            current_bid,
+            target_bid,
+            rules,
+            now,
+        )
+        override_band = bid_effect.get("target_band_override")
+        if override_band == "current" and current_bid is not None:
+            target_bid = int(round(current_bid))
+            reason += f"|{bid_effect.get('reason')}"
+        elif override_band in {"R50", "R61", "R76"}:
+            override_target = target_for_band(str(override_band), meta, rules)
+            if override_target is not None:
+                target_bid = override_target
+                meta["band"] = str(override_band)
+                reason += f"|{bid_effect.get('reason')}"
+            else:
+                reason += f"|effect_missing_{override_band}_target"
+        elif bid_effect.get("reason") and bid_effect.get("status") in {"waste_watch", "disable_watch", "effective", "neutral"}:
+            reason += f"|{bid_effect.get('reason')}"
+        delta = None if target_bid is None or current_bid is None else target_bid - current_bid
         if should_disable_keyword(score_row, rules):
             reason += "|auto_disable_candidate"
             if daily_bid_action_count(
@@ -378,25 +643,11 @@ def keyword_plans_for_context(
                 "from": recent_start.strftime("%Y-%m-%d"),
                 "to": end.strftime("%Y-%m-%d"),
             },
-            "metrics": {k: score_row.get(k) for k in [
-                "views",
-                "clicks",
-                "atbs",
-                "orders",
-                "shks",
-                "spend",
-                "ctr",
-                "atb_rate",
-                "order_cr",
-                "cpc",
-                "recent_clicks",
-                "recent_atbs",
-                "recent_orders",
-                "recent_spend",
-            ]},
+            "metrics": current_metrics,
             "baselines": baselines,
             "target_band": meta.get("band"),
             "bid_source": bid_source,
+            "bid_effect": bid_effect,
         }
         plans.append(
             KeywordPlan(
@@ -468,8 +719,11 @@ __all__ = [
     "score_keywords",
     "rec_value",
     "base_recommendations",
+    "target_from_recommendation",
     "grade_target",
     "should_disable_keyword",
+    "score_bid_effect",
+    "assess_bid_effect",
     "keyword_plans_for_context",
     "log_keyword_plans",
 ]

@@ -50,6 +50,36 @@ logs/bid_monitor.lock
 apply 全部计划仍被 config 和守护脚本阻止
 ```
 
+2026-07-01 direct search keyword bid update:
+
+```text
+Single-run RUB increase/decrease caps are removed for search keywords.
+Eligible keywords now move directly to the selected live keyword band plus buffer.
+Strict score gates choose the band:
+  A: R76 + buffer
+  B: R76 + buffer only when score >= 70 and order proof exists; otherwise R61 + buffer
+  C: R61 + buffer only when score >= 55 and cart-add proof exists; otherwise R50 + buffer
+  D/E: R50 + buffer or disable by the conservative E disable rule
+Low-volume, cooldown, daily action limit, and apply scope protections still remain active.
+```
+
+2026-07-01 post-change effect scoring:
+
+```text
+Base keyword score decides A/B/C/D/E.
+Post-change effect score decides whether the current bid band is worth keeping.
+Evaluation uses the last successful set_keyword_bid action and the bid_checks snapshot from that action time.
+Default observation gate:
+  at least 24 hours after the action
+  at least 10 post-action clicks
+A after R76 can downshift to R61 if R76 brings clicks/spend but no conversion lift.
+B after R76 can downshift to R61 if R76 does not produce orders.
+C after R61 can downshift to R50 if it does not produce cart adds/orders.
+D after R50 is marked waste_watch when it keeps spending without cart adds/orders.
+E continues to use the conservative disable rule.
+Effect downshifts have a 48-hour lockout before re-chasing a higher band.
+```
+
 保守版搜索关键词自动禁用条件：
 
 ```text
