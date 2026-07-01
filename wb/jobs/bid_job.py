@@ -1,19 +1,23 @@
 """Bid monitor job entrypoint."""
 
 import argparse
+from datetime import datetime
 import os
 from pathlib import Path
 import time
+from zoneinfo import ZoneInfo
 
 from wb.bids.bid_models import bid_rules
 from wb.core.config_loader import load_config
 from wb.core.process_lock import SingleInstanceLock
+from wb.core.runtime import write_heartbeat
 from wb.core.security import load_dotenv
 from wb.core.wb_api_client import ApiError
 from wb.services.bid_service import run_bid_check_once
 from wb.storage.bid_sqlite_store import init_bid_db
 
 check_once = run_bid_check_once
+BID_HEARTBEAT_FILE = "bid_monitor.heartbeat"
 
 
 def parse_campaign_ids(values: list[str] | None) -> set[int]:
@@ -56,6 +60,8 @@ def main() -> None:
 
     while True:
         config = load_config(config_path)
+        timezone = ZoneInfo(config.get("timezone", "Europe/Moscow"))
+        write_heartbeat(root, datetime.now(timezone), BID_HEARTBEAT_FILE)
         try:
             run_bid_check_once(
                 config,
@@ -67,15 +73,20 @@ def main() -> None:
                 run_search,
                 run_recommendations,
             )
+            write_heartbeat(root, datetime.now(timezone), BID_HEARTBEAT_FILE)
         except ApiError as exc:
+            write_heartbeat(root, datetime.now(timezone), BID_HEARTBEAT_FILE)
             print(f"API error: {exc}")
+        except Exception as exc:
+            write_heartbeat(root, datetime.now(timezone), BID_HEARTBEAT_FILE)
+            print(f"bid_check_failed: {exc}")
         if args.once:
             break
         interval = args.interval_seconds or int(bid_rules(config)["monitor_interval_seconds"])
         time.sleep(interval)
 
 
-__all__ = ["check_once", "parse_campaign_ids", "main"]
+__all__ = ["BID_HEARTBEAT_FILE", "check_once", "parse_campaign_ids", "main"]
 
 
 if __name__ == "__main__":

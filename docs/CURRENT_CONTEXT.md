@@ -1,6 +1,6 @@
 # 当前上下文更新
 
-更新时间：2026-06-30，时区：Europe/Moscow
+更新时间：2026-07-01，时区：Europe/Moscow
 
 本文记录最近一次同步到 GitHub 前的项目状态、业务规则和已确认结论。运行日志、数据库、CSV、API token 不提交仓库。
 
@@ -25,6 +25,17 @@ docs/PROJECT_AREAS.md        # 预算、搜索出价、推荐出价、数据源�
 ```
 
 当前已新增独立本地出价程序 `wb_bid_monitor.py`，不塞进预算监控主脚本。默认是 monitor-only，只记录搜索关键词和推荐位出价建议；真实写价必须显式使用 `--apply --campaign-id <计划ID>`。
+
+出价监控已新增独立心跳和守护脚本：
+
+```text
+run_bid_monitor_supervisor.ps1
+logs/bid_monitor.heartbeat
+logs/bid_monitor_supervisor.log
+logs/bid_monitor.lock
+```
+
+出价守护脚本只负责拉起和重启默认 monitor-only 的 `wb_bid_monitor.py`，不带 `--apply`，不改变真实写价安全语义。
 
 ## 当前核心规则
 

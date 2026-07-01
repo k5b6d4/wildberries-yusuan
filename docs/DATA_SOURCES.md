@@ -13,6 +13,8 @@
 | `logs/*.csv` | diagnostic exports | may contain campaign history | never commit |
 | `logs/*.log` | process logs | may contain operational details | never commit |
 | `logs/*.lock`, `logs/*.heartbeat` | process control | no meaningful business data | never commit |
+| `logs/bid_monitor.heartbeat` | bid monitor process heartbeat | no meaningful business data | never commit |
+| `logs/bid_monitor_supervisor.log` | bid monitor restart log | may contain operational details | never commit |
 
 ## Wildberries Open API
 

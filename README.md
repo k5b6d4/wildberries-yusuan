@@ -77,7 +77,20 @@ python wb_bid_monitor.py --once --campaign-id 37073953 --recommendation-only
 python wb_bid_monitor.py --once --apply --campaign-id 37073953 --search-only
 ```
 
-带自动重启守护运行：
+出价监控带自动重启守护运行，默认仍然是 monitor-only，不会真实改价：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run_bid_monitor_supervisor.ps1
+```
+
+出价守护脚本会启动 `wb_bid_monitor.py`；如果出价程序断开、报错退出或心跳超时，会等待几秒后自动重启。守护日志和心跳写入：
+
+```text
+logs/bid_monitor_supervisor.log
+logs/bid_monitor.heartbeat
+```
+
+预算监控带自动重启守护运行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\run_monitor_supervisor.ps1
@@ -131,6 +144,9 @@ logs/daily_campaign_history.csv # 每日每条计划最新快照，适合长期�
 logs/monitor.db                 # SQLite 主日志库，CSV 是同步导出
 logs/monitor.heartbeat          # 主程序心跳，供守护脚本判断是否卡死
 logs/monitor.lock               # 单实例锁，防止重复运行导致重复充值
+logs/bid_monitor.heartbeat      # 出价监控心跳，供出价守护脚本判断是否卡死
+logs/bid_monitor.lock           # 出价监控单实例锁
+logs/bid_monitor_supervisor.log # 出价守护脚本日志
 ```
 
 ### checks.csv
