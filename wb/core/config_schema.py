@@ -43,9 +43,11 @@ REQUIRED_BID_KEYS = {
     "keyword_min_views_to_change",
     "keyword_cooldown_seconds",
     "keyword_daily_change_limit",
+    "keyword_early_adjustment_min_delta",
+    "keyword_early_adjustment_min_pct",
     "keyword_max_increase_per_run",
     "keyword_min_delta_to_change",
-    "keyword_batch_size",
+    "keyword_write_delay_seconds",
     "recommendation_step",
     "recommendation_max_step",
     "recommendation_min_bid",
@@ -136,9 +138,11 @@ def validate_bid_automation(bid_automation: dict[str, Any]) -> None:
     _positive_int(bid_automation["keyword_min_views_to_change"], "bid_automation.keyword_min_views_to_change", allow_zero=True)
     _positive_int(bid_automation["keyword_cooldown_seconds"], "bid_automation.keyword_cooldown_seconds", allow_zero=True)
     _positive_int(bid_automation["keyword_daily_change_limit"], "bid_automation.keyword_daily_change_limit", allow_zero=True)
+    _positive_number(bid_automation["keyword_early_adjustment_min_delta"], "bid_automation.keyword_early_adjustment_min_delta", allow_zero=True)
+    _positive_number(bid_automation["keyword_early_adjustment_min_pct"], "bid_automation.keyword_early_adjustment_min_pct", allow_zero=True)
     _positive_number(bid_automation["keyword_max_increase_per_run"], "bid_automation.keyword_max_increase_per_run", allow_zero=True)
     _positive_number(bid_automation["keyword_min_delta_to_change"], "bid_automation.keyword_min_delta_to_change", allow_zero=True)
-    _positive_int(bid_automation["keyword_batch_size"], "bid_automation.keyword_batch_size")
+    _positive_number(bid_automation["keyword_write_delay_seconds"], "bid_automation.keyword_write_delay_seconds", allow_zero=True)
     _positive_number(bid_automation["recommendation_step"], "bid_automation.recommendation_step", allow_zero=True)
     _positive_number(bid_automation["recommendation_max_step"], "bid_automation.recommendation_max_step", allow_zero=True)
     _positive_int(bid_automation["recommendation_min_bid"], "bid_automation.recommendation_min_bid")

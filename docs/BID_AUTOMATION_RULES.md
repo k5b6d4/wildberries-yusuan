@@ -179,13 +179,14 @@ When keyword recommendations are missing:
 ### Cooldowns And Execution Limits
 
 - Monitor recommendations and scores every 30 minutes.
-- Default keyword bid cooldown: 6 hours per keyword.
+- Default keyword bid cooldown: 90 minutes per campaign/nm/keyword.
 - In cooldown, record recommendation changes but do not follow every fluctuation.
-- Early adjustment is allowed only when the new target differs from the current bid by at least 15% and at least 100 RUB, and the action direction matches the keyword grade:
+- Early adjustment is allowed only when the new target differs from the current bid by at least 20% and at least 200 RUB, and the action direction matches the keyword grade:
   - A/B: early upward adjustment allowed only for strong keywords.
   - D/E: early downward adjustment allowed; do not early chase upward movement.
-- Each keyword should change at most 2 times per day.
-- Each campaign should change only a limited batch per run in automated mode.
+- Each campaign/nm/keyword should change at most 20 successful times per day.
+- There is no per-run keyword count cap. If multiple keywords need changes in one check, process all eligible keyword changes.
+- Live keyword bid writes are submitted one keyword per request with a 5-second delay between keywords.
 - Disable actions should not be auto-reversed within 24 hours; re-enable only after review or a separate recovery rule.
 
 ### Required Logging

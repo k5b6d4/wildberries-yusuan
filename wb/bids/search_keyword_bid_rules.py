@@ -309,11 +309,13 @@ def keyword_plans_for_context(
                 int(rules["keyword_cooldown_seconds"]),
             )
             if recent:
+                early_delta = float(rules["keyword_early_adjustment_min_delta"])
+                early_pct = float(rules["keyword_early_adjustment_min_pct"]) / 100
                 early_allowed = (
                     current_bid is not None
                     and delta is not None
-                    and abs(delta) >= 100
-                    and abs(delta) / max(current_bid, 1) >= 0.15
+                    and abs(delta) >= early_delta
+                    and abs(delta) / max(current_bid, 1) >= early_pct
                     and ((score_row["grade"] in {"A", "B"} and delta > 0) or (score_row["grade"] in {"D", "E"} and delta < 0))
                 )
                 if early_allowed:

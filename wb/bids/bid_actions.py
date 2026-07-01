@@ -23,11 +23,16 @@ from wb.core.wb_api_client import ADVERT_API, request_json
 from wb.storage.bid_sqlite_store import log_bid_action
 
 
-def set_keyword_bids(token: str, campaign_id: int, nm_id: int, plans: list[KeywordPlan], batch_size: int) -> dict[str, Any]:
+def set_keyword_bids(
+    token: str,
+    campaign_id: int,
+    nm_id: int,
+    plans: list[KeywordPlan],
+    write_delay_seconds: float = 5,
+) -> dict[str, Any]:
     result = {"success": [], "failed": []}
     changes = [plan for plan in plans if plan.decision == "change" and plan.target_bid is not None]
-    for start in range(0, len(changes), batch_size):
-        chunk = changes[start:start + batch_size]
+    for index, plan in enumerate(changes):
         body = {
             "bids": [
                 {
@@ -36,13 +41,13 @@ def set_keyword_bids(token: str, campaign_id: int, nm_id: int, plans: list[Keywo
                     "norm_query": plan.keyword,
                     "bid": int(plan.target_bid),
                 }
-                for plan in chunk
             ]
         }
         payload = request_json("POST", f"{ADVERT_API}/adv/v0/normquery/bids", token, body)
         result["success"].extend(payload.get("success") or [])
         result["failed"].extend(payload.get("failed") or [])
-        time.sleep(1)
+        if index < len(changes) - 1 and write_delay_seconds > 0:
+            time.sleep(write_delay_seconds)
     return result
 
 
@@ -118,7 +123,13 @@ def apply_keyword_plans(
     changes = [plan for plan in plans if plan.decision == "change" and plan.target_bid is not None]
     if not changes:
         return
-    response = set_keyword_bids(token, ctx.campaign_id, ctx.nm_id, changes, int(rules["keyword_batch_size"]))
+    response = set_keyword_bids(
+        token,
+        ctx.campaign_id,
+        ctx.nm_id,
+        changes,
+        float(rules["keyword_write_delay_seconds"]),
+    )
     success_keywords = {item.get("norm_query") for item in response.get("success") or []}
     failed_by_keyword = {item.get("norm_query"): item for item in response.get("failed") or []}
     verified = verify_keyword_bids(token, ctx.campaign_id, ctx.nm_id, changes, [int(x) for x in rules["verify_delays_seconds"]])
