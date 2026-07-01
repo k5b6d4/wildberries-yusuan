@@ -186,6 +186,7 @@ Use these documents as the project memory layout:
 - `docs/MIGRATION_PLAN.md`: phased migration plan, hard limits, completed phases, and remaining architecture work.
 - `docs/ACTION_AUDIT_DESIGN.md`: action queue, audit fields, approval policy, and write-safety boundaries.
 - `docs/DATA_SOURCES.md`: exact endpoint inventory, payload notes, authentication requirements, and data ownership.
+- `docs/WEB_ANALYTICS_DESIGN.md`: dashboard statistics, reporting views, web data boundaries, and UI safety rules.
 - `docs/CURRENT_CONTEXT.md`: current repository state, latest operational decisions, and temporary context.
 - `docs/WB_PROMOTION_RULES.md`: WB official promotion behavior, source links, stable API conclusions, and constraints from WB docs.
 - `docs/BID_AUTOMATION_RULES.md`: project-owned bid scoring, bid action rules, cooldowns, and execution guardrails.
