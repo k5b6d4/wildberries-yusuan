@@ -3,8 +3,10 @@ param(
     [int]$MaxRestartDelaySeconds = 300,
     [int]$HeartbeatTimeoutSeconds = 2700,
     [string[]]$CampaignId = @(),
+    [switch]$Apply,
     [switch]$SearchOnly,
     [switch]$RecommendationOnly,
+    [switch]$ApplyBothBidScopes,
     [int]$IntervalSeconds = 0
 )
 
@@ -17,6 +19,18 @@ $Heartbeat = Join-Path $Logs "bid_monitor.heartbeat"
 
 if ($SearchOnly -and $RecommendationOnly) {
     throw "Use only one of -SearchOnly or -RecommendationOnly."
+}
+
+if ($ApplyBothBidScopes -and ($SearchOnly -or $RecommendationOnly)) {
+    throw "Use -ApplyBothBidScopes only when neither -SearchOnly nor -RecommendationOnly is set."
+}
+
+if ($Apply -and -not ($SearchOnly -or $RecommendationOnly -or $ApplyBothBidScopes)) {
+    throw "-Apply requires -SearchOnly, -RecommendationOnly, or -ApplyBothBidScopes."
+}
+
+if ($Apply -and $CampaignId.Count -eq 0) {
+    throw "-Apply requires at least one -CampaignId. Apply-all is intentionally blocked by the supervisor."
 }
 
 if (!(Test-Path -LiteralPath $Logs)) {
@@ -35,6 +49,9 @@ if (!(Test-Path -LiteralPath $Script)) {
 }
 
 $baseArguments = @($Script)
+if ($Apply) {
+    $baseArguments += "--apply"
+}
 foreach ($id in $CampaignId) {
     if (![string]::IsNullOrWhiteSpace($id)) {
         $baseArguments += @("--campaign-id", $id)
@@ -45,6 +62,9 @@ if ($SearchOnly) {
 }
 if ($RecommendationOnly) {
     $baseArguments += "--recommendation-only"
+}
+if ($ApplyBothBidScopes) {
+    $baseArguments += "--apply-both-bid-scopes"
 }
 if ($IntervalSeconds -gt 0) {
     $baseArguments += @("--interval-seconds", [string]$IntervalSeconds)

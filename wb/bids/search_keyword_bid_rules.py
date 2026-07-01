@@ -241,6 +241,20 @@ def grade_target(
     }
 
 
+def should_disable_keyword(score_row: dict[str, Any], rules: dict[str, Any]) -> bool:
+    if not bool(rules.get("keyword_disable_enabled", False)):
+        return False
+    return (
+        score_row["grade"] == "E"
+        and score_row["views"] >= int(rules["keyword_disable_min_views"])
+        and score_row["clicks"] >= int(rules["keyword_disable_min_clicks"])
+        and score_row["atbs"] == 0
+        and score_row["orders"] == 0
+        and score_row["recent_atbs"] == 0
+        and score_row["recent_orders"] == 0
+    )
+
+
 def keyword_plans_for_context(
     token: str,
     ctx: CampaignContext,
@@ -281,7 +295,36 @@ def keyword_plans_for_context(
         delta = None if target_bid is None or current_bid is None else target_bid - current_bid
         decision = "hold"
         reason = meta["reason"]
-        if target_bid is None:
+        if should_disable_keyword(score_row, rules):
+            reason += "|auto_disable_candidate"
+            if daily_bid_action_count(
+                db,
+                SEARCH_RULE_NAME,
+                day,
+                ctx.campaign_id,
+                ctx.nm_id,
+                "search",
+                keyword,
+            ) >= int(rules["keyword_daily_change_limit"]):
+                reason += "|daily_change_limit"
+            else:
+                recent = recent_bid_action(
+                    db,
+                    SEARCH_RULE_NAME,
+                    ctx.campaign_id,
+                    ctx.nm_id,
+                    "search",
+                    keyword,
+                    now,
+                    int(rules["keyword_cooldown_seconds"]),
+                )
+                if recent:
+                    reason += "|cooldown"
+                else:
+                    decision = "disable"
+                    target_bid = None
+                    delta = None
+        elif target_bid is None:
             reason += "|missing_target"
         elif score_row["views"] < int(rules["keyword_min_views_to_change"]):
             reason += f"|low_volume_{score_row['views']}_views"
@@ -421,22 +464,12 @@ def log_keyword_plans(
         )
 
 
-legacy_base_recommendations = base_recommendations
-legacy_bid_buffer = bid_buffer
-legacy_grade_target = grade_target
-legacy_keyword_plans_for_context = keyword_plans_for_context
-legacy_score_keywords = score_keywords
-
 __all__ = [
     "score_keywords",
     "rec_value",
     "base_recommendations",
     "grade_target",
+    "should_disable_keyword",
     "keyword_plans_for_context",
     "log_keyword_plans",
-    "legacy_base_recommendations",
-    "legacy_bid_buffer",
-    "legacy_grade_target",
-    "legacy_keyword_plans_for_context",
-    "legacy_score_keywords",
 ]

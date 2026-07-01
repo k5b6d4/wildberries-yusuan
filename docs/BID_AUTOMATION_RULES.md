@@ -1,6 +1,6 @@
 # Bid Automation Rules
 
-Last updated: 2026-06-30, Europe/Moscow.
+Last updated: 2026-07-01, Europe/Moscow.
 
 Purpose: local decision rules for WB promotion bid automation. This document contains project-owned strategy. WB official behavior, payment modes, placement definitions, and source-page references stay in `docs/WB_PROMOTION_RULES.md`.
 
@@ -27,8 +27,12 @@ Default behavior is monitor-only. Live bid writes require both:
 ```powershell
 --apply
 --campaign-id <campaign_id>
---search-only or --recommendation-only
+--search-only, --recommendation-only, or --apply-both-bid-scopes
 ```
+
+`--apply-both-bid-scopes` is intentionally separate from the default monitor
+path. Use it only when both search keyword writes and recommendation-placement
+writes are explicitly approved for the selected campaign ids.
 
 Applying to all enabled campaigns is blocked unless `config.json` explicitly sets:
 
@@ -43,6 +47,12 @@ Search keyword and recommendation placement rules can be run separately:
 ```powershell
 python wb_bid_monitor.py --once --campaign-id 37073953 --search-only
 python wb_bid_monitor.py --once --campaign-id 37073953 --recommendation-only
+```
+
+Approved live run for the two current manual CPM search campaigns:
+
+```powershell
+python wb_bid_monitor.py --apply --apply-both-bid-scopes --campaign-id 36275031 --campaign-id 37073953
 ```
 
 ## Search Keyword Bid 1.0
@@ -127,6 +137,23 @@ E: score < 30
 - E disable candidate:
   - Prefer disabling when the keyword has clear wasted spend or semantic mismatch.
   - If not disabling yet, set no higher than keyword `R50 + buffer` or the API minimum bid.
+
+Automatic disable is allowed only for a conservative E-grade case:
+
+```text
+grade = E
+views >= 300
+clicks >= 20
+orders = 0
+cart adds = 0
+recent 7-day orders = 0
+recent 7-day cart adds = 0
+```
+
+Disable writes use `POST /adv/v0/normquery/set-minus`. The implementation must
+first read `POST /adv/v0/normquery/get-minus`, preserve the existing minus list,
+append only the new disabled keyword clusters, then verify the keyword appears
+in minus after the write.
 
 ### Buffer And Bid Rounding
 

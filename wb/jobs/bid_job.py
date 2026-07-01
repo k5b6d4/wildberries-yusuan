@@ -38,6 +38,11 @@ def main() -> None:
     parser.add_argument("--campaign-id", action="append", help="Campaign ID to process. May be repeated or comma-separated.")
     parser.add_argument("--search-only", action="store_true", help="Run only search keyword bid rules")
     parser.add_argument("--recommendation-only", action="store_true", help="Run only recommendation placement bid rules")
+    parser.add_argument(
+        "--apply-both-bid-scopes",
+        action="store_true",
+        help="With --apply, explicitly allow both search keyword and recommendation placement writes.",
+    )
     parser.add_argument("--interval-seconds", type=int, help="Override continuous-loop interval")
     args = parser.parse_args()
 
@@ -49,10 +54,14 @@ def main() -> None:
         raise SystemExit("WB_API_TOKEN is not set.")
 
     selected_ids = parse_campaign_ids(args.campaign_id)
+    if args.search_only and args.recommendation_only:
+        raise SystemExit("Use only one of --search-only or --recommendation-only.")
+    if args.apply_both_bid_scopes and (args.search_only or args.recommendation_only):
+        raise SystemExit("--apply-both-bid-scopes cannot be combined with --search-only or --recommendation-only.")
     run_search = not args.recommendation_only
     run_recommendations = not args.search_only
-    if args.apply and not (args.search_only or args.recommendation_only):
-        raise SystemExit("--apply requires --search-only or --recommendation-only so the write scope is explicit.")
+    if args.apply and not (args.search_only or args.recommendation_only or args.apply_both_bid_scopes):
+        raise SystemExit("--apply requires --search-only, --recommendation-only, or --apply-both-bid-scopes.")
     db = init_bid_db(root)
 
     lock = SingleInstanceLock(root / "logs" / "bid_monitor.lock")

@@ -8,8 +8,10 @@ existing docs and scripts.
 from wb.bids.bid_actions import (
     apply_keyword_plans,
     apply_recommendation_plan,
+    set_keyword_minus,
     set_keyword_bids,
     set_recommendation_bid,
+    verify_keyword_disabled,
     verify_keyword_bids,
     verify_recommendation_bid,
 )
@@ -20,6 +22,7 @@ from wb.bids.bid_api import (
     get_adverts,
     get_bid_recommendations,
     get_keyword_bids,
+    get_keyword_minus,
     get_normquery_list,
 )
 from wb.bids.bid_models import (
@@ -59,6 +62,7 @@ from wb.bids.search_keyword_bid_rules import (
     log_keyword_plans,
     rec_value,
     score_keywords,
+    should_disable_keyword,
 )
 from wb.core.config_loader import load_config
 from wb.core.process_lock import SingleInstanceLock
@@ -104,6 +108,7 @@ __all__ = [
     "get_adverts",
     "get_bid_recommendations",
     "get_keyword_bids",
+    "get_keyword_minus",
     "get_normquery_list",
     "grade_target",
     "init_bid_db",
@@ -129,9 +134,12 @@ __all__ = [
     "score_keywords",
     "selected_campaigns",
     "set_keyword_bids",
+    "set_keyword_minus",
     "set_recommendation_bid",
+    "should_disable_keyword",
     "today_string",
     "verify_keyword_bids",
+    "verify_keyword_disabled",
     "verify_recommendation_bid",
 ]
 

@@ -22,6 +22,9 @@ DEFAULT_RULES = {
     "keyword_max_increase_per_run": 100,
     "keyword_min_delta_to_change": 5,
     "keyword_write_delay_seconds": 5,
+    "keyword_disable_enabled": True,
+    "keyword_disable_min_views": 300,
+    "keyword_disable_min_clicks": 20,
     "recommendation_step": 30,
     "recommendation_max_step": 60,
     "recommendation_min_bid": 50,
@@ -169,10 +172,6 @@ def normalized(value: float | None, p25: float | None, p75: float | None, revers
     return clamp(raw)
 
 
-LegacyCampaignContext = CampaignContext
-LegacyKeywordPlan = KeywordPlan
-LegacyRecommendationPlan = RecommendationPlan
-
 __all__ = [
     "STATUS_ACTIVE",
     "STATUS_PAUSED",
@@ -182,9 +181,6 @@ __all__ = [
     "CampaignContext",
     "KeywordPlan",
     "RecommendationPlan",
-    "LegacyCampaignContext",
-    "LegacyKeywordPlan",
-    "LegacyRecommendationPlan",
     "deep_merge",
     "bid_rules",
     "enabled_campaigns",

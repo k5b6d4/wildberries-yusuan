@@ -72,6 +72,19 @@ def get_keyword_bids(token: str, campaign_id: int, nm_id: int) -> dict[str, dict
     return {item.get("norm_query"): item for item in (payload.get("bids") or []) if item.get("norm_query")}
 
 
+def get_keyword_minus(token: str, campaign_id: int, nm_id: int) -> set[str]:
+    payload = request_json(
+        "POST",
+        f"{ADVERT_API}/adv/v0/normquery/get-minus",
+        token,
+        {"items": [{"advert_id": campaign_id, "nm_id": nm_id}]},
+    )
+    items = (payload.get("items") or []) if isinstance(payload, dict) else []
+    if not items:
+        return set()
+    return set(items[0].get("norm_queries") or [])
+
+
 def get_bid_recommendations(token: str, campaign_id: int, nm_id: int) -> dict[str, Any]:
     qs = urllib.parse.urlencode({"advertId": campaign_id, "nmId": nm_id})
     payload = request_json("GET", f"{ADVERT_API}/api/advert/v0/bids/recommendations?{qs}", token)
@@ -152,6 +165,7 @@ __all__ = [
     "campaign_contexts",
     "get_normquery_list",
     "get_keyword_bids",
+    "get_keyword_minus",
     "get_bid_recommendations",
     "collect_keyword_stats",
     "campaign_stats_summary",

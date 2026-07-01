@@ -10,7 +10,7 @@ import sqlite3
 import time
 from typing import Any
 
-from wb.bids.bid_api import get_adverts, get_keyword_bids
+from wb.bids.bid_api import get_adverts, get_keyword_bids, get_keyword_minus, get_normquery_list
 from wb.bids.bid_models import (
     CampaignContext,
     KeywordPlan,
@@ -49,6 +49,24 @@ def set_keyword_bids(
         if index < len(changes) - 1 and write_delay_seconds > 0:
             time.sleep(write_delay_seconds)
     return result
+
+
+def set_keyword_minus(token: str, campaign_id: int, nm_id: int, keywords: list[str]) -> dict[str, Any]:
+    current_minus = get_keyword_minus(token, campaign_id, nm_id)
+    requested = {keyword for keyword in keywords if keyword}
+    merged = sorted(current_minus | requested)
+    body = {
+        "advert_id": campaign_id,
+        "nm_id": nm_id,
+        "norm_queries": merged,
+    }
+    response = request_json("POST", f"{ADVERT_API}/adv/v0/normquery/set-minus", token, body)
+    return {
+        "api_response": response,
+        "previous_minus_count": len(current_minus),
+        "submitted_minus_count": len(merged),
+        "added": sorted(requested - current_minus),
+    }
 
 
 def set_recommendation_bid(token: str, plan: RecommendationPlan) -> dict[str, Any]:
@@ -93,6 +111,35 @@ def verify_keyword_bids(
     return actual
 
 
+def verify_keyword_disabled(
+    token: str,
+    campaign_id: int,
+    nm_id: int,
+    keywords: list[str],
+    delays: list[int],
+) -> dict[str, dict[str, bool]]:
+    expected = {keyword for keyword in keywords if keyword}
+    if not expected:
+        return {}
+    states: dict[str, dict[str, bool]] = {}
+    for index, delay in enumerate(delays or [10]):
+        if index > 0 or delay > 0:
+            time.sleep(delay)
+        minus = get_keyword_minus(token, campaign_id, nm_id)
+        active, excluded = get_normquery_list(token, campaign_id, nm_id)
+        states = {
+            keyword: {
+                "in_minus": keyword in minus,
+                "active": keyword in active,
+                "excluded": keyword in excluded,
+            }
+            for keyword in expected
+        }
+        if all(state["in_minus"] for state in states.values()):
+            break
+    return states
+
+
 def verify_recommendation_bid(token: str, plan: RecommendationPlan, delays: list[int]) -> float | None:
     if plan.target_bid is None:
         return None
@@ -121,52 +168,93 @@ def apply_keyword_plans(
     day: str,
 ) -> None:
     changes = [plan for plan in plans if plan.decision == "change" and plan.target_bid is not None]
-    if not changes:
-        return
-    response = set_keyword_bids(
-        token,
-        ctx.campaign_id,
-        ctx.nm_id,
-        changes,
-        float(rules["keyword_write_delay_seconds"]),
-    )
-    success_keywords = {item.get("norm_query") for item in response.get("success") or []}
-    failed_by_keyword = {item.get("norm_query"): item for item in response.get("failed") or []}
-    verified = verify_keyword_bids(token, ctx.campaign_id, ctx.nm_id, changes, [int(x) for x in rules["verify_delays_seconds"]])
-    for plan in changes:
-        api_success = plan.keyword in success_keywords
-        actual_bid = verified.get(plan.keyword)
-        success = api_success and actual_bid == plan.target_bid
-        message = {
-            "api_response": "success" if api_success else failed_by_keyword.get(plan.keyword),
-            "verified_bid": actual_bid,
-            "reason": plan.reason,
-            "score": plan.score,
-            "grade": plan.grade,
-            "r50": plan.r50,
-            "r61": plan.r61,
-            "r76": plan.r76,
-        }
-        log_bid_action(
-            db,
-            {
-                "action_date": day,
-                "checked_at": now.isoformat(timespec="seconds"),
-                "rule_name": SEARCH_RULE_NAME,
-                "campaign_id": plan.campaign_id,
-                "campaign_name": plan.campaign_name,
-                "nm_id": plan.nm_id,
-                "placement": "search",
-                "norm_query": plan.keyword,
-                "action": "set_keyword_bid",
-                "previous_bid": plan.current_bid,
-                "new_bid": plan.target_bid,
-                "delta": plan.delta,
-                "dry_run": "false",
-                "success": str(success).lower(),
-                "message": json.dumps(message, ensure_ascii=False),
-            },
+    disables = [plan for plan in plans if plan.decision == "disable"]
+    if changes:
+        response = set_keyword_bids(
+            token,
+            ctx.campaign_id,
+            ctx.nm_id,
+            changes,
+            float(rules["keyword_write_delay_seconds"]),
         )
+        success_keywords = {item.get("norm_query") for item in response.get("success") or []}
+        failed_by_keyword = {item.get("norm_query"): item for item in response.get("failed") or []}
+        verified = verify_keyword_bids(token, ctx.campaign_id, ctx.nm_id, changes, [int(x) for x in rules["verify_delays_seconds"]])
+        for plan in changes:
+            api_success = plan.keyword in success_keywords
+            actual_bid = verified.get(plan.keyword)
+            success = api_success and actual_bid == plan.target_bid
+            message = {
+                "api_response": "success" if api_success else failed_by_keyword.get(plan.keyword),
+                "verified_bid": actual_bid,
+                "reason": plan.reason,
+                "score": plan.score,
+                "grade": plan.grade,
+                "r50": plan.r50,
+                "r61": plan.r61,
+                "r76": plan.r76,
+            }
+            log_bid_action(
+                db,
+                {
+                    "action_date": day,
+                    "checked_at": now.isoformat(timespec="seconds"),
+                    "rule_name": SEARCH_RULE_NAME,
+                    "campaign_id": plan.campaign_id,
+                    "campaign_name": plan.campaign_name,
+                    "nm_id": plan.nm_id,
+                    "placement": "search",
+                    "norm_query": plan.keyword,
+                    "action": "set_keyword_bid",
+                    "previous_bid": plan.current_bid,
+                    "new_bid": plan.target_bid,
+                    "delta": plan.delta,
+                    "dry_run": "false",
+                    "success": str(success).lower(),
+                    "message": json.dumps(message, ensure_ascii=False),
+                },
+            )
+    if disables:
+        disable_keywords = [plan.keyword for plan in disables]
+        try:
+            response = set_keyword_minus(token, ctx.campaign_id, ctx.nm_id, disable_keywords)
+            verified = verify_keyword_disabled(token, ctx.campaign_id, ctx.nm_id, disable_keywords, [int(x) for x in rules["verify_delays_seconds"]])
+        except Exception as exc:
+            response = {"error": str(exc)}
+            verified = {}
+        for plan in disables:
+            state = verified.get(plan.keyword) or {}
+            success = bool(state.get("in_minus"))
+            message = {
+                "api_response": response,
+                "verified_state": state,
+                "reason": plan.reason,
+                "score": plan.score,
+                "grade": plan.grade,
+                "r50": plan.r50,
+                "r61": plan.r61,
+                "r76": plan.r76,
+            }
+            log_bid_action(
+                db,
+                {
+                    "action_date": day,
+                    "checked_at": now.isoformat(timespec="seconds"),
+                    "rule_name": SEARCH_RULE_NAME,
+                    "campaign_id": plan.campaign_id,
+                    "campaign_name": plan.campaign_name,
+                    "nm_id": plan.nm_id,
+                    "placement": "search",
+                    "norm_query": plan.keyword,
+                    "action": "disable_keyword",
+                    "previous_bid": plan.current_bid,
+                    "new_bid": None,
+                    "delta": None,
+                    "dry_run": "false",
+                    "success": str(success).lower(),
+                    "message": json.dumps(message, ensure_ascii=False),
+                },
+            )
 
 
 def apply_recommendation_plan(
@@ -214,24 +302,13 @@ def apply_recommendation_plan(
     )
 
 
-legacy_apply_keyword_plans = apply_keyword_plans
-legacy_apply_recommendation_plan = apply_recommendation_plan
-legacy_set_keyword_bids = set_keyword_bids
-legacy_set_recommendation_bid = set_recommendation_bid
-legacy_verify_keyword_bids = verify_keyword_bids
-legacy_verify_recommendation_bid = verify_recommendation_bid
-
 __all__ = [
     "set_keyword_bids",
+    "set_keyword_minus",
     "set_recommendation_bid",
     "verify_keyword_bids",
+    "verify_keyword_disabled",
     "verify_recommendation_bid",
     "apply_keyword_plans",
     "apply_recommendation_plan",
-    "legacy_apply_keyword_plans",
-    "legacy_apply_recommendation_plan",
-    "legacy_set_keyword_bids",
-    "legacy_set_recommendation_bid",
-    "legacy_verify_keyword_bids",
-    "legacy_verify_recommendation_bid",
 ]

@@ -172,10 +172,7 @@ def log_recommendation_plan(
     )
 
 
-legacy_recommendation_plan_for_context = recommendation_plan_for_context
-
 __all__ = [
     "recommendation_plan_for_context",
     "log_recommendation_plan",
-    "legacy_recommendation_plan_for_context",
 ]

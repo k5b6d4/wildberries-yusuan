@@ -24,7 +24,7 @@ docs/BID_AUTOMATION_RULES.md # 本地出价自动化策略版本：搜索关键�
 docs/PROJECT_AREAS.md        # 预算、搜索出价、推荐出价、数据源、网页 app 的业务边界
 ```
 
-当前已新增独立本地出价程序 `wb_bid_monitor.py`，不塞进预算监控主脚本。默认是 monitor-only，只记录搜索关键词和推荐位出价建议；真实写价必须显式使用 `--apply --campaign-id <计划ID>`。
+当前已新增独立本地出价程序 `wb_bid_monitor.py`，不塞进预算监控主脚本。默认是 monitor-only，只记录搜索关键词和推荐位出价建议；真实写价必须显式使用 `--apply --campaign-id <计划ID>` 和明确范围参数。
 
 出价监控已新增独立心跳和守护脚本：
 
@@ -36,6 +36,33 @@ logs/bid_monitor.lock
 ```
 
 出价守护脚本只负责拉起和重启默认 monitor-only 的 `wb_bid_monitor.py`，不带 `--apply`，不改变真实写价安全语义。
+
+2026-07-01 已补充出价真实执行保护：
+
+```text
+默认仍是 monitor-only
+真实 apply 必须显式指定 campaign-id
+搜索和推荐单独 apply 时使用 --search-only 或 --recommendation-only
+搜索+推荐双范围 apply 必须显式使用 --apply-both-bid-scopes
+当前允许真实 apply 的范围只包含：
+  36275031
+  37073953
+apply 全部计划仍被 config 和守护脚本阻止
+```
+
+保守版搜索关键词自动禁用条件：
+
+```text
+grade = E
+views >= 300
+clicks >= 20
+orders = 0
+atbs = 0
+recent_orders = 0
+recent_atbs = 0
+```
+
+禁用动作会先读取 WB 当前 minus list，再追加新禁用词并写回，避免覆盖已有禁用词。
 
 当前搜索关键词出价时间规则：
 
