@@ -16,6 +16,7 @@ from wb.bids.bid_models import (
     KeywordPlan,
     SEARCH_RULE_NAME,
     bid_buffer,
+    bid_daypart,
     ceil_to_5,
     div,
     normalized,
@@ -30,6 +31,8 @@ from wb.storage.bid_sqlite_store import (
     log_bid_check,
     recent_bid_action,
 )
+
+BAND_RANK = {"R50": 1, "R61": 2, "R76": 3}
 
 
 def score_keywords(
@@ -161,12 +164,46 @@ def target_from_recommendation(value: float | None, rules: dict[str, Any]) -> tu
     return int(target), reason
 
 
+def capped_band(band: str | None, max_band: str | None) -> str | None:
+    if band not in BAND_RANK or max_band not in BAND_RANK:
+        return band
+    if BAND_RANK[band] > BAND_RANK[max_band]:
+        return max_band
+    return band
+
+
+def apply_daypart_band_limit(
+    grade: str,
+    band: str | None,
+    rules: dict[str, Any],
+    now: datetime | None,
+) -> tuple[str | None, list[str], dict[str, Any]]:
+    daypart = bid_daypart(now, rules)
+    period = daypart.get("period")
+    if not daypart.get("enabled") or band not in BAND_RANK:
+        return band, [], daypart
+
+    if period == "low_traffic":
+        max_band = str(rules["dayparting_low_traffic_search_max_band"])
+        limited = capped_band(band, max_band)
+        if limited != band:
+            return limited, [f"daypart_low_traffic_cap_{band}_to_{limited}"], daypart
+    elif period == "transition" and grade == "B":
+        max_band = str(rules["dayparting_transition_b_max_band"])
+        limited = capped_band(band, max_band)
+        if limited != band:
+            return limited, [f"daypart_transition_B_cap_{band}_to_{limited}"], daypart
+
+    return band, [], daypart
+
+
 def grade_target(
     score_row: dict[str, Any],
     rec: dict[str, Any],
     base: dict[str, Any],
     current_bid: float | None,
     rules: dict[str, Any],
+    now: datetime | None = None,
 ) -> tuple[int | None, dict[str, Any]]:
     r50 = rec_value(rec, "reachMin")
     r61 = rec_value(rec, "reachMedium")
@@ -226,6 +263,17 @@ def grade_target(
             band = "min_bid"
             reason.append("fallback_min_bid")
 
+    original_band = band
+    limited_band, daypart_reason, daypart = apply_daypart_band_limit(grade, band, rules, now)
+    if limited_band != band:
+        base_value = {"R50": r50, "R61": r61, "R76": r76}.get(limited_band)
+        band = limited_band
+        reason.extend(daypart_reason)
+        if base_value is None:
+            base_value = search_competitive
+            band = "search_competitive"
+            reason.append(f"fallback_after_daypart_{limited_band}_missing")
+
     if base_value is None:
         return None, {
             "r50": r50,
@@ -235,6 +283,8 @@ def grade_target(
             "search_leader": search_leader,
             "search_top2": search_top2,
             "band": band,
+            "daypart": daypart,
+            "pre_daypart_band": original_band,
             "reason": "|".join(reason + ["missing_target"]),
         }
 
@@ -249,6 +299,8 @@ def grade_target(
         "search_leader": search_leader,
         "search_top2": search_top2,
         "band": band,
+        "daypart": daypart,
+        "pre_daypart_band": original_band,
         "reason": "|".join(reason),
     }
 
@@ -504,7 +556,7 @@ def keyword_plans_for_context(
         bid_row = keyword_bids.get(keyword)
         current_bid = float(bid_row["bid"]) if bid_row and bid_row.get("bid") is not None else ctx.search_bid
         bid_source = "keyword" if bid_row else "search_default"
-        target_bid, meta = grade_target(score_row, rec_by_keyword.get(keyword) or {}, base, current_bid, rules)
+        target_bid, meta = grade_target(score_row, rec_by_keyword.get(keyword) or {}, base, current_bid, rules, now=now)
         decision = "hold"
         reason = meta["reason"]
         current_metrics = {k: score_row.get(k) for k in [
@@ -646,6 +698,8 @@ def keyword_plans_for_context(
             "metrics": current_metrics,
             "baselines": baselines,
             "target_band": meta.get("band"),
+            "pre_daypart_band": meta.get("pre_daypart_band"),
+            "daypart": meta.get("daypart"),
             "bid_source": bid_source,
             "bid_effect": bid_effect,
         }
@@ -720,6 +774,7 @@ __all__ = [
     "rec_value",
     "base_recommendations",
     "target_from_recommendation",
+    "apply_daypart_band_limit",
     "grade_target",
     "should_disable_keyword",
     "score_bid_effect",

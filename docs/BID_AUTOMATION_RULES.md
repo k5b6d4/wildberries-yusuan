@@ -1,6 +1,6 @@
 # Bid Automation Rules
 
-Last updated: 2026-07-01, Europe/Moscow.
+Last updated: 2026-07-03, Europe/Moscow.
 
 Purpose: local decision rules for WB promotion bid automation. This document contains project-owned strategy. WB official behavior, payment modes, placement definitions, and source-page references stay in `docs/WB_PROMOTION_RULES.md`.
 
@@ -245,6 +245,27 @@ When keyword recommendations are missing:
 - C: use search-level `competitiveBid` or keep current bid until more data is available.
 - D/E: use the API minimum bid or disable, depending on semantic fit and wasted spend.
 
+### Time-Of-Day Bid Guard
+
+The first version uses local Moscow time and the historical hourly pattern from the two manual CPM search campaigns. The local sample showed the weakest traffic from `01:00` to `06:00`, a recovery window from `06:00` to `09:00`, and the strongest traffic around `20:00` to `23:00`.
+
+Search keyword dayparting:
+
+- `01:00-06:00` low traffic:
+  - Do not chase `R76`.
+  - A and B keywords are capped at `R61 + buffer`.
+  - C/D/E keywords keep their normal lower-band logic.
+- `06:00-09:00` transition:
+  - A keywords use the normal rule and can still use `R76 + buffer`.
+  - B keywords do not chase `R76`; strong B is capped at `R61 + buffer`.
+  - C/D/E keywords keep their normal logic.
+- `09:00-00:00` normal traffic:
+  - Use the grade and post-change effect rules without daypart caps.
+- `20:00-23:00` high traffic:
+  - A and strictly qualified B keywords may use high-band targets under the normal score gates.
+
+Dayparting never upgrades a keyword. It only caps a selected higher band to a safer lower band. All score, sample, cooldown, daily-limit, disable, and effect-lockout gates still apply.
+
 ### Cooldowns And Execution Limits
 
 - Monitor recommendations and scores every 30 minutes.
@@ -365,6 +386,7 @@ Hold the bid when:
 - Per-day change count limit: 2.
 - Per-keyword/search bid automation must stay separate from recommendation-placement automation.
 - Do not use search keyword `R76` to raise recommendation-placement bids.
+- During `01:00-06:00` low traffic, do not automatically increase recommendation-placement bids. If the controlled experiment direction is down, a small decrease is still allowed.
 - Do not let recommendation bid changes interfere with budget top-up rules.
 - Use campaign-level min/max recommendation bid guardrails once configured; until then, require manual review before large day-over-day drift accumulates.
 - Log every recommendation bid decision, including hold decisions.

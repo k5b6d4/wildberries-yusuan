@@ -39,6 +39,14 @@ REQUIRED_RULE_KEYS = {
 REQUIRED_BID_KEYS = {
     "monitor_interval_seconds",
     "allow_apply_all_campaigns",
+    "dayparting_enabled",
+    "dayparting_low_traffic_start_hour",
+    "dayparting_low_traffic_end_hour",
+    "dayparting_transition_start_hour",
+    "dayparting_transition_end_hour",
+    "dayparting_low_traffic_search_max_band",
+    "dayparting_transition_b_max_band",
+    "dayparting_recommendation_low_traffic_no_increase",
     "keyword_min_bid",
     "keyword_min_views_to_change",
     "keyword_cooldown_seconds",
@@ -100,6 +108,15 @@ def _positive_int(value: Any, field: str, allow_zero: bool = False) -> None:
         _require(value > 0, f"{field} must be > 0")
 
 
+def _hour(value: Any, field: str) -> None:
+    _require(isinstance(value, int) and not isinstance(value, bool), f"{field} must be an integer")
+    _require(0 <= value <= 23, f"{field} must be between 0 and 23")
+
+
+def _bid_band(value: Any, field: str) -> None:
+    _require(value in {"R50", "R61", "R76"}, f"{field} must be one of R50, R61, R76")
+
+
 def _check_sensitive_keys(value: Any, path: str = "config") -> None:
     if isinstance(value, dict):
         for key, nested in value.items():
@@ -146,6 +163,17 @@ def validate_bid_automation(bid_automation: dict[str, Any]) -> None:
     _require(not missing, f"bid_automation missing keys: {', '.join(sorted(missing))}")
     _positive_int(bid_automation["monitor_interval_seconds"], "bid_automation.monitor_interval_seconds")
     _require(isinstance(bid_automation["allow_apply_all_campaigns"], bool), "bid_automation.allow_apply_all_campaigns must be boolean")
+    _require(isinstance(bid_automation["dayparting_enabled"], bool), "bid_automation.dayparting_enabled must be boolean")
+    _hour(bid_automation["dayparting_low_traffic_start_hour"], "bid_automation.dayparting_low_traffic_start_hour")
+    _hour(bid_automation["dayparting_low_traffic_end_hour"], "bid_automation.dayparting_low_traffic_end_hour")
+    _hour(bid_automation["dayparting_transition_start_hour"], "bid_automation.dayparting_transition_start_hour")
+    _hour(bid_automation["dayparting_transition_end_hour"], "bid_automation.dayparting_transition_end_hour")
+    _bid_band(bid_automation["dayparting_low_traffic_search_max_band"], "bid_automation.dayparting_low_traffic_search_max_band")
+    _bid_band(bid_automation["dayparting_transition_b_max_band"], "bid_automation.dayparting_transition_b_max_band")
+    _require(
+        isinstance(bid_automation["dayparting_recommendation_low_traffic_no_increase"], bool),
+        "bid_automation.dayparting_recommendation_low_traffic_no_increase must be boolean",
+    )
     _positive_int(bid_automation["keyword_min_bid"], "bid_automation.keyword_min_bid")
     _positive_int(bid_automation["keyword_min_views_to_change"], "bid_automation.keyword_min_views_to_change", allow_zero=True)
     _positive_int(bid_automation["keyword_cooldown_seconds"], "bid_automation.keyword_cooldown_seconds", allow_zero=True)

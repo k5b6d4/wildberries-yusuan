@@ -1,8 +1,13 @@
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from wb.bids.bid_models import bid_rules
+from wb.bids.bid_models import CampaignContext, bid_rules
+from wb.bids.recommendation_bid_rules import recommendation_plan_for_context
 from wb.bids.search_keyword_bid_rules import assess_bid_effect, grade_target
+from wb.storage.bid_sqlite_store import init_bid_db, log_bid_action
 
 
 class BidRuleTests(unittest.TestCase):
@@ -67,6 +72,135 @@ class BidRuleTests(unittest.TestCase):
 
         self.assertEqual(target, 710)
         self.assertEqual(meta["band"], "R61")
+
+    def test_low_traffic_caps_a_from_r76_to_r61(self) -> None:
+        score_row = {
+            "grade": "A",
+            "recent_orders": 2,
+            "orders": 4,
+            "atb_rate": 38,
+            "campaign_atb_median": 20,
+            "score": 82,
+        }
+        rec = {
+            "reachMedium": {"bidKopecks": 87000},
+            "reachMax": {"bidKopecks": 150000},
+        }
+        now = datetime(2026, 7, 3, 2, tzinfo=timezone.utc)
+
+        target, meta = grade_target(score_row, rec, {}, current_bid=1000, rules=bid_rules({}), now=now)
+
+        self.assertEqual(target, 880)
+        self.assertEqual(meta["band"], "R61")
+        self.assertEqual(meta["pre_daypart_band"], "R76")
+        self.assertIn("daypart_low_traffic_cap_R76_to_R61", meta["reason"])
+
+    def test_transition_caps_strong_b_from_r76_to_r61(self) -> None:
+        score_row = {
+            "grade": "B",
+            "recent_orders": 1,
+            "orders": 3,
+            "atb_rate": 30,
+            "campaign_atb_median": 20,
+            "score": 72,
+        }
+        rec = {
+            "reachMedium": {"bidKopecks": 87000},
+            "reachMax": {"bidKopecks": 150000},
+        }
+        now = datetime(2026, 7, 3, 7, tzinfo=timezone.utc)
+
+        target, meta = grade_target(score_row, rec, {}, current_bid=900, rules=bid_rules({}), now=now)
+
+        self.assertEqual(target, 880)
+        self.assertEqual(meta["band"], "R61")
+        self.assertEqual(meta["pre_daypart_band"], "R76")
+        self.assertIn("daypart_transition_B_cap_R76_to_R61", meta["reason"])
+
+    def test_transition_keeps_a_on_normal_r76_rule(self) -> None:
+        score_row = {
+            "grade": "A",
+            "recent_orders": 2,
+            "orders": 4,
+            "atb_rate": 38,
+            "campaign_atb_median": 20,
+            "score": 82,
+        }
+        rec = {
+            "reachMedium": {"bidKopecks": 87000},
+            "reachMax": {"bidKopecks": 150000},
+        }
+        now = datetime(2026, 7, 3, 7, tzinfo=timezone.utc)
+
+        target, meta = grade_target(score_row, rec, {}, current_bid=900, rules=bid_rules({}), now=now)
+
+        self.assertEqual(target, 1510)
+        self.assertEqual(meta["band"], "R76")
+        self.assertNotIn("daypart_transition", meta["reason"])
+
+    def test_recommendation_low_traffic_blocks_automatic_increase(self) -> None:
+        now = datetime(2026, 7, 3, 2, tzinfo=timezone.utc)
+        ctx = CampaignContext(
+            campaign_id=37073953,
+            configured_name="search",
+            api_name="search",
+            advert={"timestamps": {"created": "2026-06-30T00:00:00+00:00"}},
+            nm_id=123,
+            status=9,
+            search_bid=800,
+            recommendation_bid=500,
+        )
+        with TemporaryDirectory() as tmp:
+            db = init_bid_db(Path(tmp))
+            with patch("wb.bids.recommendation_bid_rules.campaign_stats_summary", return_value={}):
+                plan = recommendation_plan_for_context("token", ctx, bid_rules({}), db, now, "2026-07-03")
+            db.close()
+
+        self.assertEqual(plan.decision, "hold")
+        self.assertIsNone(plan.target_bid)
+        self.assertEqual(plan.reason, "daypart_low_traffic_no_increase")
+
+    def test_recommendation_low_traffic_allows_controlled_decrease(self) -> None:
+        now = datetime(2026, 7, 3, 2, tzinfo=timezone.utc)
+        ctx = CampaignContext(
+            campaign_id=37073953,
+            configured_name="search",
+            api_name="search",
+            advert={"timestamps": {"created": "2026-06-30T00:00:00+00:00"}},
+            nm_id=123,
+            status=9,
+            search_bid=800,
+            recommendation_bid=500,
+        )
+        with TemporaryDirectory() as tmp:
+            db = init_bid_db(Path(tmp))
+            log_bid_action(
+                db,
+                {
+                    "action_date": "2026-07-02",
+                    "checked_at": (now - timedelta(hours=8)).isoformat(),
+                    "rule_name": "recommendation_bid_1.0",
+                    "campaign_id": 37073953,
+                    "campaign_name": "search",
+                    "nm_id": 123,
+                    "placement": "recommendations",
+                    "norm_query": "",
+                    "action": "set_recommendation_bid",
+                    "previous_bid": 470,
+                    "new_bid": 500,
+                    "delta": 30,
+                    "dry_run": "false",
+                    "success": "true",
+                    "message": "{}",
+                },
+            )
+            with patch("wb.bids.recommendation_bid_rules.campaign_stats_summary", return_value={}):
+                plan = recommendation_plan_for_context("token", ctx, bid_rules({}), db, now, "2026-07-03")
+            db.close()
+
+        self.assertEqual(plan.decision, "change")
+        self.assertEqual(plan.target_bid, 470)
+        self.assertIn("daypart_low_traffic_decrease_allowed", plan.reason)
 
     def test_a_r76_poor_post_action_effect_downshifts_to_r61(self) -> None:
         now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)

@@ -78,6 +78,21 @@ C after R61 can downshift to R50 if it does not produce cart adds/orders.
 D after R50 is marked waste_watch when it keeps spending without cart adds/orders.
 E continues to use the conservative disable rule.
 Effect downshifts have a 48-hour lockout before re-chasing a higher band.
+
+2026-07-03 search and recommendation dayparting guard:
+
+```text
+Time zone: Europe/Moscow.
+Low traffic window: 01:00-06:00.
+  Search keywords: do not chase R76; A/B are capped at R61 + buffer.
+  Recommendation placement: do not automatically increase; controlled decreases remain allowed.
+Transition window: 06:00-09:00.
+  A keywords follow the normal rule and can still use R76 when eligible.
+  B keywords do not chase R76 and are capped at R61 + buffer.
+  C/D/E keep their normal lower-band logic.
+Normal/high traffic: 09:00-00:00, including 20:00-23:00 evening peak.
+  Existing grade, effect, cooldown, and daily-limit gates apply normally.
+```
 ```
 
 保守版搜索关键词自动禁用条件：

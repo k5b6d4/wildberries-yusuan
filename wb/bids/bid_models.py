@@ -13,6 +13,14 @@ RECOMMENDATION_RULE_NAME = "recommendation_bid_1.0"
 
 DEFAULT_RULES = {
     "monitor_interval_seconds": 1800,
+    "dayparting_enabled": True,
+    "dayparting_low_traffic_start_hour": 1,
+    "dayparting_low_traffic_end_hour": 6,
+    "dayparting_transition_start_hour": 6,
+    "dayparting_transition_end_hour": 9,
+    "dayparting_low_traffic_search_max_band": "R61",
+    "dayparting_transition_b_max_band": "R61",
+    "dayparting_recommendation_low_traffic_no_increase": True,
     "keyword_min_bid": 350,
     "keyword_min_views_to_change": 100,
     "keyword_cooldown_seconds": 5400,
@@ -123,6 +131,40 @@ def today_string(timezone: ZoneInfo) -> str:
     return datetime.now(timezone).strftime("%Y-%m-%d")
 
 
+def hour_in_window(hour: int, start_hour: int, end_hour: int) -> bool:
+    hour %= 24
+    start_hour %= 24
+    end_hour %= 24
+    if start_hour == end_hour:
+        return False
+    if start_hour < end_hour:
+        return start_hour <= hour < end_hour
+    return hour >= start_hour or hour < end_hour
+
+
+def bid_daypart(now: datetime | None, rules: dict[str, Any]) -> dict[str, Any]:
+    if now is None or not bool(rules.get("dayparting_enabled", False)):
+        return {"enabled": False, "period": "normal", "hour": None}
+
+    hour = now.hour
+    if hour_in_window(
+        hour,
+        int(rules["dayparting_low_traffic_start_hour"]),
+        int(rules["dayparting_low_traffic_end_hour"]),
+    ):
+        period = "low_traffic"
+    elif hour_in_window(
+        hour,
+        int(rules["dayparting_transition_start_hour"]),
+        int(rules["dayparting_transition_end_hour"]),
+    ):
+        period = "transition"
+    else:
+        period = "normal"
+
+    return {"enabled": True, "period": period, "hour": hour}
+
+
 def rub_from_kopecks(value: Any) -> float | None:
     if not isinstance(value, (int, float)):
         return None
@@ -195,6 +237,8 @@ __all__ = [
     "enabled_campaigns",
     "selected_campaigns",
     "today_string",
+    "hour_in_window",
+    "bid_daypart",
     "rub_from_kopecks",
     "bid_buffer",
     "round_to_5",

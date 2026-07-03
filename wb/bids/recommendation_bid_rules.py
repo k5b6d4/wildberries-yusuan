@@ -10,6 +10,7 @@ from wb.bids.bid_models import (
     CampaignContext,
     RECOMMENDATION_RULE_NAME,
     RecommendationPlan,
+    bid_daypart,
     round_to_5,
 )
 from wb.storage.bid_sqlite_store import (
@@ -43,6 +44,8 @@ def recommendation_plan_for_context(
         "recent": {"from": recent_start.strftime("%Y-%m-%d"), "to": now.strftime("%Y-%m-%d"), "metrics": recent_stats},
         "stats_split": "not_validated",
     }
+    daypart = bid_daypart(now, rules)
+    stats["daypart"] = daypart
 
     if current_bid is None:
         return RecommendationPlan(
@@ -108,6 +111,25 @@ def recommendation_plan_for_context(
     else:
         direction = 1
         reason = "controlled_experiment_increase_no_placement_split"
+
+    if (
+        direction > 0
+        and daypart.get("period") == "low_traffic"
+        and bool(rules.get("dayparting_recommendation_low_traffic_no_increase", False))
+    ):
+        return RecommendationPlan(
+            ctx.campaign_id,
+            ctx.api_name or ctx.configured_name,
+            ctx.nm_id,
+            current_bid,
+            None,
+            None,
+            "hold",
+            "daypart_low_traffic_no_increase",
+            stats,
+        )
+    if direction < 0 and daypart.get("period") == "low_traffic":
+        reason += "|daypart_low_traffic_decrease_allowed"
 
     target_bid = round_to_5(current_bid + direction * step)
     if target_bid < int(rules["recommendation_min_bid"]):
