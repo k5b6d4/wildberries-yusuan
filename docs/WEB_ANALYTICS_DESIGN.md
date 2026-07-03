@@ -45,19 +45,46 @@ wb/storage/ + wb/core/
 
 The web layer owns presentation, filters, pagination, and user-facing labels. Services own data composition and validation. Domain packages own decision rules.
 
+## Local URL Contract
+
+Local dashboard ports are part of the web app operating model:
+
+- `http://127.0.0.1:8787/`: formal local dashboard entrypoint for day-to-day use.
+- `http://127.0.0.1:8788/`: preview and test entrypoint for dashboard changes before promoting them to `8787`.
+
+`web_dashboard.py` defaults to port `8787`. Preview runs should set `WB_DASHBOARD_PORT=8788`.
+
+Documentation should reference `8787` as the stable user-facing URL and mention `8788` only as the preview/test URL. Do not create separate dashboard code paths for the two ports; they should run the same web entrypoint with different runtime port configuration.
+
 ## Data Sources
 
 Primary local sources:
 
 - `config.json`: whitelist and rule configuration.
 - `logs/monitor.db`: checks, actions, campaign snapshots, bid decisions, and action audit tables when migrations are applied.
+- `logs/monitor.heartbeat`: budget monitor heartbeat timestamp.
+- `logs/bid_monitor.heartbeat`: bid monitor heartbeat timestamp.
 - `logs/checks.csv`: derived diagnostic export.
 - `logs/actions.csv`: derived action export.
 - `logs/daily_campaign_history.csv`: derived daily snapshot export.
 
 External API data should reach the dashboard through services only. The dashboard must not hold raw tokens or cookies.
 
+Bid monitor fields displayed by the web layer come from stored bid checks and actions. In particular, post-change effect data should be read from `bid_checks.stats_json.bid_effect` and `bid_actions.message` when present. The web layer may translate and group those fields, but it must not recalculate bid decisions.
+
 ## View Plan
+
+### Current Phase 1 Navigation
+
+The local dashboard is a single-page app with these sections:
+
+- Overview;
+- Budget Monitor;
+- Bid Monitor;
+- Action Audit;
+- Config Status.
+
+Bid action records belong under Bid Monitor, not as a separate top-level page. This keeps recommendation context and submitted bid action history in the same operator workflow.
 
 ### Overview
 
@@ -70,8 +97,15 @@ Suggested cards and tables:
 - active/paused campaign counts;
 - today's successful top-up amount;
 - today's top-up attempt count;
+- today's bid action count;
+- budget monitor heartbeat state;
+- bid monitor heartbeat state;
 - campaigns blocked by risk rules;
 - latest warnings, including negative budget and repeated top-up guardrails.
+- recent failed operations with Chinese operator-facing labels;
+- recent high-risk actions from the action/audit tables.
+
+Token/API status may be displayed as configured or missing, but token values must never be rendered.
 
 ### Budget Monitor
 
@@ -93,6 +127,12 @@ Suggested fields:
 - 20-minute and 1-hour top-up attempt counts;
 - daily amount and count usage.
 
+Current UI notes:
+
+- The `allow start` column is a read-only status button with color differentiation.
+- The button must not call campaign-start functions.
+- Blocking reasons and decisions are translated for operators when possible.
+
 ### Bid Monitor
 
 Purpose: inspect bid recommendations before any live bid write.
@@ -111,6 +151,15 @@ Suggested fields:
 - cooldown state;
 - apply status;
 - verification status.
+
+Current UI notes:
+
+- Campaigns are grouped first. Each campaign row is clickable and opens its bid detail section.
+- Campaign grouping shows search recommendation count, recommendation-placement count, change count, disable-candidate count, effect-alert count, and monitor-only/apply state.
+- Details show `target_band`, `bid_effect.status`, `bid_effect.score`, and `bid_effect.reason` when these fields exist in stored `stats_json`.
+- Effect statuses such as pending window, low sample, downshift, waste watch, disable watch, effective, neutral, and lockout are display-only signals.
+- Disable candidates are display-only unless a backend action/audit flow explicitly allows execution.
+- Bid action records are displayed below the bid recommendation detail and include action type, old bid, submitted bid, target band, API result summary, verification result, and failure reason.
 
 ### Action Audit
 
@@ -131,6 +180,17 @@ Suggested fields:
 - verification status;
 - error message.
 
+Current high-risk action families:
+
+- `budget_topup`;
+- `campaign_start`;
+- `set_keyword_bid`;
+- `set_recommendation_bid`;
+- `config_update`;
+- `campaign_whitelist_add`;
+- `campaign_whitelist_update`;
+- `campaign_whitelist_delete`.
+
 ### Reports
 
 Purpose: compare trends without changing automation behavior.
@@ -143,6 +203,31 @@ Suggested reports:
 - bid recommendation changes by campaign;
 - bid action impact after cooldown windows;
 - budget and bid combined campaign diagnostics.
+
+### Config Status
+
+Purpose: inspect configuration state and operator-editable whitelist scope.
+
+Suggested fields:
+
+- whitelisted campaign id and name;
+- enabled flag;
+- budget-zero auto-start allowance;
+- budget dry-run/live state;
+- bid monitor-only/apply state;
+- keyword cooldown and daily change limits;
+- keyword write delay;
+- keyword early-adjustment thresholds;
+- keyword effect scoring enablement, observation window, lockout window, and sample thresholds;
+- keyword disable enablement and minimum view/click thresholds;
+- recommendation-placement step and daily limits;
+- token configured/missing status without exposing token values.
+
+Current UI notes:
+
+- Whitelist add uses a modal.
+- The add flow must validate through services and write config-change audit records.
+- Config status may show safe threshold values, but sensitive credentials and runtime data dumps must not be displayed.
 
 ## Metrics Rules
 
@@ -164,6 +249,25 @@ The dashboard must not directly call:
 
 Any future write-like UI action must go through services and action/audit helpers.
 
+Buttons allowed in the current dashboard:
+
+- navigation buttons;
+- filters and placement selectors;
+- read-only status buttons;
+- campaign detail entry buttons;
+- whitelist add modal controls routed through the existing config service and audit helpers.
+
+Buttons that should not exist until the backend action/audit flow explicitly allows them:
+
+- top up now;
+- start campaign now;
+- set keyword bid now;
+- set recommendation bid now;
+- disable keyword now;
+- switch live/apply mode for bid automation.
+
+Web rendering may display monitor-only/apply state, but it must not change dry-run/apply/live semantics.
+
 ## Maintenance Checklist
 
 When adding or changing dashboard statistics:
@@ -174,10 +278,26 @@ When adding or changing dashboard statistics:
 4. Add labels for stale, missing, or delayed data.
 5. Add tests for formatter/service behavior where practical.
 6. Verify no tokens, cookies, DB files, CSV exports, or logs are committed.
+7. Confirm the change works on preview port `8788` before promoting the same code to formal port `8787`.
+
+## Current Implementation Snapshot
+
+As of the current Phase 1 dashboard update:
+
+- `8787` is the formal local dashboard URL.
+- `8788` is the preview/test URL.
+- Dashboard navigation uses Overview, Budget Monitor, Bid Monitor, Action Audit, and Config Status.
+- Recent failed operations are translated to Chinese operator-facing text.
+- Budget Monitor shows `allow start` as a colored read-only button.
+- Bid Monitor groups rows by campaign and lets operators open each campaign detail.
+- Bid action records are nested inside Bid Monitor.
+- Bid Monitor reads `stats_json` so it can show target band, bid-effect status, effect score, effect reason, disable candidates, and effect alerts.
+- Config Status has a whitelist add modal and records whitelist changes through the configured service/audit path.
+- The web layer still does not expose direct budget top-up, campaign-start, keyword-bid, recommendation-bid, or keyword-disable execution buttons.
 
 ## Open Questions
 
 - Whether dashboard statistics should use only SQLite or also live-read some WB state through services.
 - Whether action/audit tables should become the only source for action history after migrations are auto-run.
-- Whether bid action impact should be evaluated in web views or only in analytics/report jobs.
+- Whether bid action impact should be evaluated outside `wb/bids/`; the current dashboard only renders stored `bid_effect` results.
 - Whether remote access will be supported; if yes, authentication must be designed before binding beyond localhost.

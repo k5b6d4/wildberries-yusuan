@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from wb.actions.audit_log import ActionRequest, AuditEvent, record_action_request, record_audit_event
+from wb.core.config_schema import ConfigValidationError, validate_config
 from wb.core.security import load_dotenv
 from wb.services.campaign_service import campaign_name, validate_campaign_exists
 from wb.services.config_service import read_config, write_config_atomic
@@ -18,7 +20,9 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "config.json"
 DB_PATH = ROOT / "logs" / "monitor.db"
 HEARTBEAT_PATH = ROOT / "logs" / "monitor.heartbeat"
+BID_HEARTBEAT_PATH = ROOT / "logs" / "bid_monitor.heartbeat"
 SUPERVISOR_LOG = ROOT / "logs" / "monitor_supervisor.log"
+BID_SUPERVISOR_LOG = ROOT / "logs" / "bid_monitor_supervisor.log"
 
 
 HTML = r"""<!doctype html>
@@ -26,137 +30,442 @@ HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>WB 广告预算监控</title>
+  <title>WB 聚合运营台</title>
   <style>
-    :root { color-scheme: light; --border:#d8dee8; --bg:#f6f7f9; --panel:#fff; --text:#172033; --muted:#6b7280; --good:#087f5b; --bad:#c92a2a; --warn:#b7791f; }
-    * { box-sizing: border-box; }
+    :root {
+      color-scheme: light;
+      --bg:#f3f5f8;
+      --surface:#ffffff;
+      --surface-soft:#f8fafc;
+      --line:#d9e0ea;
+      --line-strong:#bdc7d5;
+      --text:#172033;
+      --muted:#667085;
+      --accent:#2454a6;
+      --accent-soft:#e8eefb;
+      --good:#087f5b;
+      --good-bg:#e7f6ef;
+      --bad:#b42318;
+      --bad-bg:#fde8e6;
+      --warn:#a15c00;
+      --warn-bg:#fff3d7;
+    }
+    * { box-sizing:border-box; }
     body { margin:0; font:14px/1.45 "Segoe UI", Arial, sans-serif; color:var(--text); background:var(--bg); }
-    header { display:flex; align-items:center; justify-content:space-between; padding:14px 18px; background:#172033; color:white; position:sticky; top:0; z-index:2; }
-    h1 { font-size:18px; margin:0; font-weight:650; }
-    main { padding:16px; max-width:1600px; margin:0 auto; }
-    section { background:var(--panel); border:1px solid var(--border); border-radius:6px; margin-bottom:14px; overflow:hidden; }
-    h2 { font-size:15px; margin:0; padding:12px 14px; border-bottom:1px solid var(--border); background:#fbfcfe; }
-    .grid { display:grid; grid-template-columns:repeat(5, minmax(150px, 1fr)); gap:10px; padding:12px; }
-    .metric { border:1px solid var(--border); border-radius:6px; padding:10px; background:#fff; min-height:64px; }
-    .metric span { display:block; color:var(--muted); font-size:12px; }
-    .metric strong { font-size:18px; }
-    .toolbar { display:flex; gap:8px; align-items:center; padding:10px 12px; border-bottom:1px solid var(--border); flex-wrap:wrap; }
-    input, select, button { height:32px; border:1px solid var(--border); border-radius:5px; padding:0 9px; background:white; }
-    button { cursor:pointer; background:#172033; color:white; border-color:#172033; }
-    button.secondary { background:white; color:#172033; }
-    button.enable { background:#087f5b; border-color:#087f5b; color:white; }
-    button.disable { background:#b7791f; border-color:#b7791f; color:white; }
-    button.danger { background:#b42318; border-color:#b42318; }
-    table { width:100%; border-collapse:collapse; }
-    th, td { border-bottom:1px solid var(--border); padding:7px 8px; text-align:left; vertical-align:top; white-space:nowrap; }
-    th { background:#fbfcfe; color:#374151; font-size:12px; position:sticky; top:0; z-index:2; box-shadow:0 1px 0 var(--border); }
-    td.wrap { white-space:normal; min-width:220px; max-width:420px; }
-    .table-wrap { overflow:auto; max-height:520px; }
-    .ok { color:var(--good); font-weight:650; }
-    .bad { color:var(--bad); font-weight:650; }
-    .warn { color:var(--warn); font-weight:650; }
+    button, input, select { font:inherit; }
+    .app { min-height:100vh; display:grid; grid-template-columns:232px minmax(0, 1fr); }
+    .side { background:#111827; color:white; padding:16px 12px; position:sticky; top:0; height:100vh; }
+    .brand { padding:4px 8px 16px; border-bottom:1px solid rgba(255,255,255,.16); }
+    .brand h1 { font-size:17px; line-height:1.2; margin:0 0 6px; font-weight:700; letter-spacing:0; }
+    .brand .sub { color:#b6c0d0; font-size:12px; }
+    .nav { display:grid; gap:5px; padding-top:14px; }
+    .nav button { height:36px; border:0; border-radius:6px; background:transparent; color:#d9e2ef; text-align:left; padding:0 10px; cursor:pointer; }
+    .nav button.active, .nav button:hover { background:#243244; color:white; }
+    .content { min-width:0; }
+    header { min-height:64px; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 18px; background:var(--surface); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+    .page-title { display:flex; align-items:center; gap:10px; min-width:0; }
+    .page-title h2 { margin:0; font-size:18px; font-weight:700; }
+    .topbar { display:flex; align-items:center; justify-content:flex-end; gap:8px; flex-wrap:wrap; }
+    main { padding:16px; max-width:1680px; margin:0 auto; }
+    .view { display:none; }
+    .view.active { display:block; }
+    .band { background:var(--surface); border:1px solid var(--line); border-radius:8px; overflow:hidden; margin-bottom:14px; }
+    .band-head { min-height:43px; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 12px; border-bottom:1px solid var(--line); background:var(--surface-soft); }
+    .band-head h3 { margin:0; font-size:14px; font-weight:700; }
+    .band-body { padding:12px; }
+    .metrics { display:grid; grid-template-columns:repeat(6, minmax(150px, 1fr)); gap:10px; }
+    .metric { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:10px; min-height:74px; }
+    .metric span { display:block; color:var(--muted); font-size:12px; margin-bottom:6px; }
+    .metric strong { display:block; font-size:20px; line-height:1.1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .metric small { display:block; color:var(--muted); margin-top:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .status-grid { display:grid; grid-template-columns:repeat(3, minmax(240px, 1fr)); gap:10px; }
+    .task { border:1px solid var(--line); border-radius:8px; padding:10px; background:var(--surface); min-height:112px; }
+    .task-title { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
+    .task-title strong { font-size:14px; }
+    .task dl { display:grid; grid-template-columns:88px minmax(0, 1fr); margin:0; gap:5px 8px; }
+    .task dt { color:var(--muted); }
+    .task dd { margin:0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .toolbar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+    .filters { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    input, select { height:32px; border:1px solid var(--line-strong); border-radius:6px; background:white; padding:0 9px; min-width:150px; }
+    input[type="date"] { min-width:138px; }
+    button { height:32px; border:1px solid var(--accent); border-radius:6px; padding:0 10px; background:var(--accent); color:white; cursor:pointer; }
+    button.secondary { background:white; color:var(--accent); }
+    button.ghost { background:transparent; color:var(--text); border-color:var(--line-strong); }
+    .pill { display:inline-flex; align-items:center; max-width:100%; border-radius:999px; padding:2px 8px; border:1px solid var(--line-strong); font-size:12px; color:var(--muted); background:white; white-space:nowrap; }
+    .pill.ok { color:var(--good); border-color:#9bd2bd; background:var(--good-bg); }
+    .pill.bad { color:var(--bad); border-color:#f2aaa5; background:var(--bad-bg); }
+    .pill.warn { color:var(--warn); border-color:#e9c46a; background:var(--warn-bg); }
+    .table-wrap { overflow:auto; max-height:560px; }
+    table { width:100%; border-collapse:collapse; min-width:960px; }
+    th, td { border-bottom:1px solid var(--line); padding:7px 8px; text-align:left; vertical-align:top; white-space:nowrap; }
+    th { position:sticky; top:0; z-index:2; background:#f8fafc; color:#384357; font-size:12px; box-shadow:0 1px 0 var(--line); }
+    td.wrap { white-space:normal; min-width:220px; max-width:460px; }
+    .ok { color:var(--good); font-weight:700; }
+    .bad { color:var(--bad); font-weight:700; }
+    .warn { color:var(--warn); font-weight:700; }
     .muted { color:var(--muted); }
-    .pill { display:inline-block; border:1px solid var(--border); border-radius:999px; padding:2px 7px; font-size:12px; }
-    .msg { padding:8px 12px; color:var(--muted); }
-    @media (max-width: 900px) { .grid { grid-template-columns:1fr 1fr; } th, td { font-size:12px; } }
+    .split { display:grid; grid-template-columns:minmax(0, 1.2fr) minmax(360px, .8fr); gap:14px; }
+    .config-grid { display:grid; grid-template-columns:repeat(3, minmax(240px, 1fr)); gap:10px; }
+    .kv { border:1px solid var(--line); border-radius:8px; padding:10px; background:white; }
+    .kv h4 { margin:0 0 8px; font-size:13px; }
+    .kv dl { display:grid; grid-template-columns:minmax(120px, .8fr) minmax(0, 1.2fr); gap:6px 10px; margin:0; }
+    .kv dt { color:var(--muted); }
+    .kv dd { margin:0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .status-button { display:inline-flex; align-items:center; justify-content:center; min-width:74px; height:28px; border-radius:6px; border:1px solid var(--line-strong); font-weight:700; font-size:12px; padding:0 8px; }
+    .status-button.allow { color:var(--good); border-color:#9bd2bd; background:var(--good-bg); }
+    .status-button.block { color:var(--bad); border-color:#f2aaa5; background:var(--bad-bg); }
+    .status-button.warn { color:var(--warn); border-color:#e9c46a; background:var(--warn-bg); }
+    .status-button.muted { color:var(--muted); background:#f2f4f7; }
+    .clickable-row { cursor:pointer; }
+    .clickable-row:hover, .clickable-row.active { background:var(--accent-soft); }
+    .mini-button { min-width:54px; height:28px; padding:0 8px; }
+    .modal-backdrop { display:none; position:fixed; inset:0; z-index:20; background:rgba(15,23,42,.46); align-items:center; justify-content:center; padding:16px; }
+    .modal-backdrop.open { display:flex; }
+    .modal { width:min(520px, 100%); background:white; border-radius:8px; border:1px solid var(--line); box-shadow:0 18px 48px rgba(15,23,42,.22); }
+    .modal-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 14px; border-bottom:1px solid var(--line); }
+    .modal-head h3 { margin:0; font-size:15px; }
+    .modal-body { display:grid; gap:10px; padding:14px; }
+    .modal-body label { display:grid; gap:5px; color:var(--muted); }
+    .modal-body input[type="checkbox"] { min-width:auto; height:auto; }
+    .modal-actions { display:flex; justify-content:flex-end; gap:8px; padding:12px 14px; border-top:1px solid var(--line); }
+    .form-msg { min-height:20px; color:var(--muted); }
+    @media (max-width: 1180px) {
+      .app { grid-template-columns:1fr; }
+      .side { position:relative; height:auto; }
+      .nav { grid-template-columns:repeat(3, minmax(0, 1fr)); }
+      .metrics { grid-template-columns:repeat(3, minmax(150px, 1fr)); }
+      .status-grid, .split, .config-grid { grid-template-columns:1fr; }
+    }
+    @media (max-width: 760px) {
+      header { align-items:flex-start; flex-direction:column; }
+      main { padding:10px; }
+      .metrics { grid-template-columns:1fr 1fr; }
+      .nav { grid-template-columns:1fr 1fr; }
+      th, td { font-size:12px; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <h1>WB 广告预算监控</h1>
-    <div><span id="lastRefresh" class="muted"></span> <button onclick="loadAll()">刷新</button></div>
-  </header>
-  <main>
-    <section>
-      <h2>实时状态</h2>
-      <div class="grid">
-        <div class="metric"><span>心跳状态</span><strong id="heartbeatStatus">-</strong></div>
-        <div class="metric"><span>最新心跳</span><strong id="heartbeatTime">-</strong></div>
-        <div class="metric"><span>今日充值</span><strong id="todayTopup">-</strong></div>
-        <div class="metric"><span>今日操作次数</span><strong id="todayActions">-</strong></div>
-        <div class="metric"><span>白名单计划</span><strong id="campaignCount">-</strong></div>
+  <div class="app">
+    <aside class="side">
+      <div class="brand">
+        <h1>WB 聚合运营台</h1>
+        <div class="sub">本地预览</div>
       </div>
-    </section>
+      <nav class="nav" aria-label="页面导航">
+        <button class="active" data-view="overview">首页总览</button>
+        <button data-view="budget">预算维护</button>
+        <button data-view="bids">出价监控</button>
+        <button data-view="audit">统一审计</button>
+        <button data-view="config">配置状态</button>
+      </nav>
+    </aside>
+    <div class="content">
+      <header>
+        <div class="page-title">
+          <h2 id="pageTitle">首页总览</h2>
+          <span id="configMode" class="pill">-</span>
+        </div>
+        <div class="topbar">
+          <span id="budgetChip" class="pill">预算任务 -</span>
+          <span id="bidChip" class="pill">出价任务 -</span>
+          <span id="tokenChip" class="pill">Token -</span>
+          <span id="lastRefresh" class="muted"></span>
+          <button class="secondary" onclick="loadAll()">刷新</button>
+        </div>
+      </header>
+      <main>
+        <section id="overview" class="view active">
+          <div class="band">
+            <div class="band-head"><h3>今日总览</h3></div>
+            <div class="band-body">
+              <div class="metrics">
+                <div class="metric"><span>今日自动充值金额</span><strong id="todayTopup">-</strong><small id="todayTopupSub">-</small></div>
+                <div class="metric"><span>今日自动充值次数</span><strong id="todayTopupCount">-</strong><small>预算充值</small></div>
+                <div class="metric"><span>今日出价提交</span><strong id="todayBidActions">-</strong><small>仅真实提交</small></div>
+                <div class="metric"><span>白名单计划</span><strong id="campaignCount">-</strong><small id="campaignSub">-</small></div>
+                <div class="metric"><span>最近失败操作</span><strong id="failedCount">-</strong><small>预算 / 出价</small></div>
+                <div class="metric"><span>高风险请求</span><strong id="riskCount">-</strong><small>审计记录</small></div>
+              </div>
+            </div>
+          </div>
+          <div class="band">
+            <div class="band-head"><h3>自动化任务状态</h3></div>
+            <div class="band-body">
+              <div class="status-grid">
+                <div class="task">
+                  <div class="task-title"><strong>预算监控</strong><span id="budgetTaskPill" class="pill">-</span></div>
+                  <dl><dt>最新心跳</dt><dd id="budgetHeartbeat">-</dd><dt>心跳年龄</dt><dd id="budgetHeartbeatAge">-</dd><dt>阈值</dt><dd id="budgetHeartbeatLimit">-</dd></dl>
+                </div>
+                <div class="task">
+                  <div class="task-title"><strong>出价监控</strong><span id="bidTaskPill" class="pill">-</span></div>
+                  <dl><dt>最新心跳</dt><dd id="bidHeartbeat">-</dd><dt>心跳年龄</dt><dd id="bidHeartbeatAge">-</dd><dt>阈值</dt><dd id="bidHeartbeatLimit">-</dd></dl>
+                </div>
+                <div class="task">
+                  <div class="task-title"><strong>运行安全</strong><span id="applyPill" class="pill">-</span></div>
+                  <dl><dt>预算模式</dt><dd id="dryRunState">-</dd><dt>全量 apply</dt><dd id="applyAllState">-</dd><dt>Token</dt><dd id="tokenState">-</dd></dl>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="split">
+            <div class="band">
+              <div class="band-head"><h3>最近失败操作</h3></div>
+              <div class="table-wrap">
+                <table><thead><tr><th>时间</th><th>来源</th><th>计划ID</th><th>类型</th><th>错误信息</th></tr></thead><tbody id="recentFailureRows"></tbody></table>
+              </div>
+            </div>
+            <div class="band">
+              <div class="band-head"><h3>最近高风险 action</h3></div>
+              <div class="table-wrap">
+                <table><thead><tr><th>时间</th><th>类型</th><th>计划ID</th><th>状态</th></tr></thead><tbody id="riskRows"></tbody></table>
+              </div>
+            </div>
+          </div>
+        </section>
 
-    <section>
-      <h2>白名单与实时数据</h2>
-      <div class="toolbar">
-        <input id="newCampaignId" placeholder="计划ID">
-        <input id="newCampaignName" placeholder="计划名称，可空">
-        <label><input id="newAutoStart" type="checkbox" checked style="height:auto"> 预算0暂停后自动启动</label>
-        <button onclick="addCampaign()">添加白名单</button>
-        <span id="configMessage" class="msg"></span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr>
-            <th>ID</th><th>启用</th><th>名称</th><th>SKU</th><th>状态</th><th>可售/总库存</th><th>预算</th><th>费用</th><th>订单金额</th><th>占比</th><th>判断</th><th>原因</th><th>操作</th>
-          </tr></thead>
-          <tbody id="campaignRows"></tbody>
-        </table>
-      </div>
-    </section>
+        <section id="budget" class="view">
+          <div class="band">
+            <div class="toolbar">
+              <div class="filters">
+                <input id="budgetFilter" data-filter-table="campaignRows" placeholder="筛选计划 / SKU / 原因">
+                <input id="historyDate" type="date">
+                <button class="secondary" onclick="loadHistory()">查询历史</button>
+              </div>
+              <span class="pill warn">配置修改请到配置状态页</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>ID</th><th>启用</th><th>计划名称</th><th>状态</th><th>预算</th><th>今日费用</th><th>订单金额</th><th>付费占比</th><th>库存</th><th>允许启动</th><th>判断</th><th>拦截原因</th></tr></thead>
+                <tbody id="campaignRows"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="band">
+            <div class="band-head"><h3>预算操作历史</h3></div>
+            <div class="table-wrap">
+              <table><thead><tr><th>时间</th><th>计划ID</th><th>计划</th><th>动作</th><th>金额</th><th>结果</th><th>信息</th></tr></thead><tbody id="actionRows"></tbody></table>
+            </div>
+          </div>
+          <div class="band">
+            <div class="band-head"><h3>每日历史快照</h3></div>
+            <div class="table-wrap">
+              <table><thead><tr><th>日期</th><th>ID</th><th>计划</th><th>SKU</th><th>库存</th><th>预算</th><th>费用</th><th>订单金额</th><th>订单</th><th>占比</th><th>判断</th><th>原因</th></tr></thead><tbody id="historyRows"></tbody></table>
+            </div>
+          </div>
+        </section>
 
-    <section>
-      <h2>操作历史</h2>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>时间</th><th>计划ID</th><th>计划</th><th>动作</th><th>金额</th><th>结果</th><th>信息</th></tr></thead>
-          <tbody id="actionRows"></tbody>
-        </table>
-      </div>
-    </section>
+        <section id="bids" class="view">
+          <div class="band">
+            <div class="band-head"><h3>广告计划</h3><span id="bidModePill" class="pill">monitor-only</span></div>
+            <div class="toolbar">
+              <div class="filters">
+                <input id="bidCampaignFilter" data-filter-table="bidCampaignRows" placeholder="筛选计划">
+              </div>
+              <span class="pill warn">点击计划进入详情</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>计划ID</th><th>计划</th><th>最新检查</th><th>搜索建议</th><th>推荐位建议</th><th>建议变更</th><th>禁用候选</th><th>效果提醒</th><th>monitor-only</th><th>操作</th></tr></thead>
+                <tbody id="bidCampaignRows"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="band">
+            <div class="band-head"><h3 id="selectedBidTitle">计划详情</h3></div>
+            <div class="toolbar">
+              <div class="filters">
+                <input id="bidFilter" data-filter-table="bidRows" placeholder="筛选关键词 / 原因">
+                <select id="placementFilter" onchange="renderBids()"><option value="">全部 placement</option><option value="search">搜索关键词</option><option value="recommendations">推荐位</option></select>
+              </div>
+              <span class="pill">只读建议，不发起改价</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>时间</th><th>计划ID</th><th>计划</th><th>nm_id</th><th>placement</th><th>关键词/推荐位</th><th>当前出价</th><th>R50</th><th>R61</th><th>R76</th><th>建议出价</th><th>建议动作</th><th>等级</th><th>目标档位</th><th>效果状态</th><th>效果分</th><th>效果原因</th><th>原因</th><th>模式</th></tr></thead>
+                <tbody id="bidRows"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="band">
+            <div class="band-head"><h3>出价操作记录</h3></div>
+            <div class="toolbar">
+              <input id="bidActionFilter" data-filter-table="bidActionRows" placeholder="筛选计划 / 关键词 / API 返回">
+              <span class="pill warn">只显示已记录提交，不发起改价</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>时间</th><th>规则</th><th>动作</th><th>计划ID</th><th>计划</th><th>nm_id</th><th>关键词或推荐位</th><th>旧出价</th><th>实际提交出价</th><th>目标档位</th><th>差值</th><th>结果</th><th>API/验证信息</th></tr></thead>
+                <tbody id="bidActionRows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
 
-    <section>
-      <h2>每日历史</h2>
-      <div class="toolbar">
-        <input id="historyDate" type="date">
-        <button onclick="loadHistory()">查询</button>
+        <section id="audit" class="view">
+          <div class="band">
+            <div class="toolbar">
+              <input id="auditFilter" data-filter-table="auditRows" placeholder="筛选 action / 状态 / 计划">
+              <span class="pill">budget_topup · campaign_start · set_keyword_bid · set_recommendation_bid · config_update</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>时间</th><th>来源</th><th>action</th><th>计划ID</th><th>nm_id</th><th>placement</th><th>关键词</th><th>状态</th><th>审批</th><th>dry-run</th><th>请求值 / 结果</th></tr></thead>
+                <tbody id="auditRows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section id="config" class="view">
+          <div class="band">
+            <div class="band-head"><h3>配置状态</h3><span id="configValidation" class="pill">-</span></div>
+            <div class="band-body">
+              <div class="config-grid">
+                <div class="kv"><h4>预算规则</h4><dl id="budgetRules"></dl></div>
+                <div class="kv"><h4>出价规则</h4><dl id="bidRules"></dl></div>
+                <div class="kv"><h4>安全开关</h4><dl id="safetyRules"></dl></div>
+              </div>
+            </div>
+          </div>
+          <div class="band">
+            <div class="band-head"><h3>白名单计划</h3><button class="secondary" onclick="openAddCampaignModal()">添加计划</button></div>
+            <div class="table-wrap">
+              <table><thead><tr><th>计划ID</th><th>名称</th><th>启用</th><th>预算0自动启动</th></tr></thead><tbody id="configCampaignRows"></tbody></table>
+            </div>
+          </div>
+          <div class="band">
+            <div class="band-head"><h3>配置修改审计</h3></div>
+            <div class="table-wrap">
+              <table><thead><tr><th>时间</th><th>action</th><th>状态</th><th>审批</th><th>请求值</th></tr></thead><tbody id="configAuditRows"></tbody></table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <div id="addCampaignModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="addCampaignTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="addCampaignTitle">添加白名单计划</h3>
+        <button class="ghost mini-button" onclick="closeAddCampaignModal()">关闭</button>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>日期</th><th>ID</th><th>计划</th><th>SKU</th><th>可售/总库存</th><th>预算</th><th>费用</th><th>订单金额</th><th>订单</th><th>占比</th><th>判断</th><th>原因</th></tr></thead>
-          <tbody id="historyRows"></tbody>
-        </table>
+      <div class="modal-body">
+        <label>计划 ID
+          <input id="newCampaignId" inputmode="numeric" placeholder="例如 37073953">
+        </label>
+        <label>计划名称
+          <input id="newCampaignName" placeholder="可空，保存时优先使用 WB API 名称">
+        </label>
+        <label>
+          <span><input id="newAutoStart" type="checkbox" checked> 预算为 0 且暂停时允许自动启动</span>
+        </label>
+        <div id="configMessage" class="form-msg"></div>
       </div>
-    </section>
-  </main>
+      <div class="modal-actions">
+        <button class="secondary" onclick="closeAddCampaignModal()">取消</button>
+        <button onclick="addCampaign()">添加</button>
+      </div>
+    </div>
+  </div>
 <script>
+const state = { bids: [], bidActions: [], audit: [], selectedBidCampaignId: null };
 const fmt = v => (v === null || v === undefined || v === '') ? '-' : v;
-const cls = (ok) => ok ? 'ok' : 'bad';
-const statusText = v => ({'7':'已归档', '9':'进行中', '11':'暂停/启动中'})[String(v)] || fmt(v);
-const decisionText = v => ({
-  active_budget_low: '进行中，余额低，允许充值',
-  active_budget_enough: '进行中，余额充足',
-  paused_zero_budget: '暂停且预算为0，允许充值并启动',
-  paused_budget_positive: '暂停但预算大于0，不处理',
-  paused_auto_start_not_allowed: '暂停自动启动未开启',
-  duplicate_sku_lower_spend: '同型号低花费计划，跳过',
-  blocked: '已拦截',
-  unsupported_status: '状态不支持',
-  error: '检查出错'
+const esc = v => String(fmt(v)).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const cls = ok => ok ? 'ok' : 'bad';
+const pillCls = ok => ok ? 'pill ok' : 'pill bad';
+const secondsText = v => v === null || v === undefined ? '-' : `${v}s`;
+const rub = v => (v === null || v === undefined || v === '') ? '-' : `${Number(v || 0).toLocaleString('ru-RU')} RUB`;
+const stockText = r => `${fmt(r.quantity)} / ${fmt(r.quantity_full)}`;
+const statusText = v => ({'7':'已归档','9':'进行中','11':'暂停/启动中'})[String(v)] || fmt(v);
+const actionText = v => ({
+  topup:'充值', start_request:'启动请求', start_verify:'启动复查',
+  set_keyword_bid:'关键词改价', set_recommendation_bid:'推荐位改价',
+  disable_keyword:'禁用关键词', campaign_whitelist_add:'添加白名单计划',
+  campaign_whitelist_update:'更新白名单计划', campaign_whitelist_delete:'删除白名单计划'
 })[String(v)] || fmt(v);
+const sourceText = v => ({budget:'预算监控', bid:'出价监控', system:'系统事件', legacy_budget:'历史预算操作', legacy_bid:'历史出价操作', web:'网页控制台'})[String(v)] || fmt(v);
+const failureActionText = v => ({
+  topup:'充值失败', start_request:'启动请求失败', start_verify:'启动复查失败',
+  warning:'警告', error:'错误', set_keyword_bid:'关键词改价失败',
+  set_recommendation_bid:'推荐位改价失败', disable_keyword:'禁用关键词失败'
+})[String(v)] || actionText(v);
+const successText = v => v === 'true' ? '成功' : (v === 'false' ? '失败' : fmt(v));
+const statusValueText = v => ({true:'成功', false:'失败', queued:'已排队', requested:'已请求', applied:'已应用', blocked:'已阻止', pending:'待审批', not_required:'无需审批'})[String(v)] || fmt(v);
+const decisionText = v => ({
+  active_budget_low:'允许充值', active_budget_enough:'余额充足', paused_zero_budget:'允许充值并启动',
+  paused_budget_positive:'暂停但有预算', paused_auto_start_not_allowed:'未允许启动',
+  duplicate_sku_lower_spend:'同型号跳过', blocked:'已拦截', unsupported_status:'状态不支持',
+  error:'检查出错', change:'建议变更', hold:'保持', increase:'建议上调', decrease:'建议下调',
+  disable:'建议禁用'
+})[String(v)] || fmt(v);
+const parseJsonValue = value => {
+  if (!value) return {};
+  if (typeof value === 'object') return value;
+  try {
+    const parsed = JSON.parse(String(value));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+};
+const statsFor = row => parseJsonValue(row.stats_json);
+const bidEffectFor = row => parseJsonValue(statsFor(row).bid_effect);
+const targetBandFor = row => statsFor(row).target_band || '-';
+const messageObject = value => parseJsonValue(value);
+const targetBandFromMessage = value => messageObject(value).target_band || '-';
+const effectStatusText = value => ({
+  disabled:'效果评分关闭', no_action_history:'无历史改价', missing_action_time:'缺少改价时间',
+  missing_action_snapshot:'缺少改价时快照', observing:'观察中', pending_window:'观察窗口未到',
+  low_sample:'样本不足', downshift:'建议降档', waste_watch:'消耗观察',
+  disable_watch:'禁用观察', effective:'效果良好', neutral:'效果中性', lockout:'降档锁定中'
+})[String(value)] || fmt(value);
+const effectStatusClass = status => {
+  if (['downshift', 'waste_watch', 'disable_watch', 'lockout'].includes(String(status))) return 'warn';
+  if (String(status) === 'effective') return 'allow';
+  if (!status || ['no_action_history', 'pending_window', 'low_sample', 'observing', 'neutral', 'disabled'].includes(String(status))) return 'muted';
+  return 'block';
+};
+const effectStatusBadge = effect => {
+  const status = effect && effect.status;
+  return `<span class="status-button ${effectStatusClass(status)}">${esc(effectStatusText(status))}</span>`;
+};
+const isDisableCandidate = row => row.decision === 'disable' || String(row.reason || '').includes('auto_disable_candidate');
+const hasEffectAlert = row => {
+  const effect = bidEffectFor(row);
+  return ['downshift', 'waste_watch', 'disable_watch', 'lockout'].includes(String(effect.status)) ||
+    String(row.reason || '').includes('effect_downshift') ||
+    String(row.reason || '').includes('effect_lockout') ||
+    String(row.reason || '').includes('effect_D_R50_waste_watch') ||
+    String(row.reason || '').includes('effect_E_disable_watch');
+};
 const reasonText = value => {
   if (!value) return '-';
   const map = {
-    stock_below_threshold: '库存低于阈值',
-    spend_share_too_high: '付费占比过高',
-    no_order_spend_limit: '无订单消耗接近上限',
-    budget_unreadable: '预算读取失败',
-    budget_negative: '预算接口返回负数，已熔断',
-    recent_topup_cooldown: '刚充值过，冷却中',
-    account_daily_topup_limit: '超过账户每日充值上限',
-    campaign_daily_topup_limit: '超过单计划每日充值上限',
-    campaign_daily_topup_count_limit: '超过单计划每日充值次数',
-    campaign_20m_topup_count_limit: '20分钟内已充值过',
-    campaign_1h_topup_count_limit: '1小时内充值次数已达上限',
-    budget_not_low: '余额未低于触发线',
-    paused_budget_positive: '暂停但仍有预算',
-    auto_start_zero_budget_not_allowed: '未允许预算0暂停后自动启动',
-    fresh_budget_no_longer_low: '充值前复查余额已恢复',
-    fresh_budget_no_longer_zero: '充值前复查预算不再为0',
-    fresh_budget_unreadable: '充值前预算读取失败',
-    fresh_budget_negative: '充值前复查预算为负数，已跳过'
+    stock_below_threshold:'库存低于阈值', spend_share_too_high:'付费占比过高',
+    no_order_spend_limit:'无订单消耗接近上限', budget_unreadable:'预算读取失败',
+    budget_negative:'预算接口返回负数', recent_topup_cooldown:'充值冷却中',
+    account_daily_topup_limit:'账户每日上限', campaign_daily_topup_limit:'单计划每日金额上限',
+    campaign_daily_topup_count_limit:'单计划每日次数上限', campaign_20m_topup_count_limit:'20分钟内已充值',
+    campaign_1h_topup_count_limit:'1小时内次数上限', budget_not_low:'余额未低于触发线',
+    paused_budget_positive:'暂停但仍有预算',
+    auto_start_zero_budget_not_allowed:'未允许预算0自动启动', low_volume:'数据量不足',
+    already_near_target:'接近目标价', daily_change_limit:'每日次数上限', cooldown:'冷却中',
+    min_bid_floor:'最低出价保护', monitor_only:'只监控', direct_recommendation:'使用关键词推荐价',
+    missing_target:'缺少目标出价', early_adjustment:'大幅变化，允许提前调整',
+    auto_disable_candidate:'自动禁用候选', disable:'建议禁用', disabled:'规则关闭',
+    pending_window:'效果观察窗口未到', low_sample:'改价后样本不足',
+    no_action_history:'无历史改价', missing_action_snapshot:'缺少改价时快照',
+    missing_action_time:'缺少改价时间', observing:'效果观察中',
+    effect_lockout_after_downshift:'降档后锁定中',
+    effect_downshift_A_R76_to_R61:'A 词 R76 效果差，降到 R61',
+    effect_downshift_B_R76_to_R61:'B 词 R76 效果差，降到 R61',
+    effect_downshift_C_R61_to_R50:'C 词 R61 效果差，降到 R50',
+    effect_D_R50_waste_watch:'D 词 R50 消耗观察',
+    effect_E_disable_watch:'E 词禁用观察',
+    effect_positive:'改价后效果良好',
+    effect_neutral:'改价后效果中性'
   };
   return String(value).split('|').map(part => {
     const [key, rest] = part.split('=', 2);
@@ -164,130 +473,415 @@ const reasonText = value => {
     if (map[key]) return rest ? `${map[key]}：${rest}` : map[key];
     if (key === 'model_key') return `同型号组：${rest || ''}`;
     if (key === 'winner_campaign_id') return `保留计划ID：${rest || ''}`;
-    if (key === 'winner_spend') return `保留计划费用：${rest || ''}`;
     if (key === 'own_spend') return `本计划费用：${rest || ''}`;
-    if (key && key.startsWith('status_')) return `状态不支持：${key.slice(7)}`;
+    if (part.startsWith('low_volume_') && part.endsWith('_views')) return `数据量不足：${part.replace('low_volume_', '').replace('_views', '')} 浏览`;
+    if (part.startsWith('effect_missing_') && part.endsWith('_target')) return `效果降档缺少 ${part.replace('effect_missing_', '').replace('_target', '')} 目标价`;
+    if (part.startsWith('effect_')) return `效果规则：${part}`;
     return part;
   }).join('；');
 };
-const actionText = v => ({
-  topup: '充值',
-  start_request: '启动请求',
-  start_verify: '启动复查'
-})[String(v)] || fmt(v);
-const successText = v => v === 'true' ? '成功' : (v === 'false' ? '失败' : fmt(v));
-const stockText = r => `${fmt(r.quantity)} / ${fmt(r.quantity_full)}`;
+const messageText = value => {
+  if (!value) return '-';
+  const text = String(value);
+  const direct = {
+    fresh_budget_unreadable:'充值前预算读取失败',
+    fresh_budget_negative:'充值前预算为负数，已跳过',
+    fresh_budget_no_longer_low:'充值前复查余额已恢复',
+    fresh_budget_no_longer_zero:'充值前复查预算不再为 0',
+    dry_run:'dry-run 模拟记录',
+    started:'启动请求已提交'
+  };
+  if (direct[text]) return direct[text];
+  if (text.includes('advert has no budget to start')) return '广告计划没有可启动预算';
+  if (text.includes('API error')) return text.replace('API error', '接口错误');
+  if (text.includes('check_once_failed')) {
+    if (text.includes('The handshake operation timed out')) return '单轮检查失败：接口 SSL 握手超时';
+    if (text.includes('UNEXPECTED_EOF_WHILE_READING')) return '单轮检查失败：SSL 连接提前关闭';
+    let translated = text.replace('check_once_failed:', '单轮检查失败：');
+    translated = translated.replace('<timed out>', '执行超时');
+    translated = translated.replace('timed out', '执行超时');
+    translated = translated.replace('<EOF occurred in violation of protocol', '连接提前关闭');
+    translated = translated.replace('EOF occurred in violation of protocol', '连接提前关闭');
+    translated = translated.replace(/<urlopen error /g, '');
+    translated = translated.replace(/>/g, '');
+    return translated;
+  }
+  if (text.includes('<timed out>')) return text.replace('<timed out>', '执行超时');
+  if (text.includes('timed out')) return text.replace('timed out', '执行超时');
+  if (text.includes('EOF occurred in violation of protocol')) return text.replace('EOF occurred in violation of protocol', '连接提前关闭');
+  if (text.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text);
+      const parts = [];
+      if ('error' in parsed) parts.push(`错误：${parsed.error}`);
+      if ('reason' in parsed) parts.push(`原因：${reasonText(parsed.reason)}`);
+      if ('before_budget_total' in parsed) parts.push(`充值前预算：${parsed.before_budget_total}`);
+      if ('after_budget_total' in parsed) parts.push(`充值后预算：${parsed.after_budget_total}`);
+      if ('status' in parsed) parts.push(`状态：${statusText(parsed.status)}`);
+      if ('budget_total' in parsed) parts.push(`预算：${parsed.budget_total}`);
+      if ('actual_bid' in parsed) parts.push(`验证出价：${parsed.actual_bid}`);
+      if ('verified_bid' in parsed) parts.push(`验证出价：${parsed.verified_bid ?? '-'}`);
+      if ('verified_state' in parsed) {
+        const state = parseJsonValue(parsed.verified_state);
+        if ('in_minus' in state) parts.push(`禁用验证：${state.in_minus ? '已进 minus' : '未确认'}`);
+        else parts.push('禁用验证：已返回');
+      }
+      if ('score' in parsed) parts.push(`评分：${parsed.score}`);
+      if ('grade' in parsed) parts.push(`等级：${parsed.grade}`);
+      if ('target_band' in parsed) parts.push(`目标档位：${parsed.target_band || '-'}`);
+      if ('bid_effect' in parsed) {
+        const effect = parseJsonValue(parsed.bid_effect);
+        if (effect.status) parts.push(`效果：${effectStatusText(effect.status)}`);
+        if ('score' in effect) parts.push(`效果分：${effect.score}`);
+        if (effect.reason) parts.push(`效果原因：${reasonText(effect.reason)}`);
+      }
+      if ('api_response' in parsed) {
+        const apiResponse = parsed.api_response;
+        if (apiResponse === 'success') parts.push('接口返回：成功');
+        else if (apiResponse && typeof apiResponse === 'object' && apiResponse.error) parts.push(`接口错误：${apiResponse.error}`);
+        else parts.push('接口已返回');
+      }
+      return parts.length ? parts.join('；') : text;
+    } catch (e) {
+      return reasonText(text);
+    }
+  }
+  return reasonText(text);
+};
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, opts);
+async function api(path) {
+  const res = await fetch(path);
   const data = await res.json();
   if (!res.ok || data.ok === false) throw new Error(data.error || res.statusText);
   return data;
 }
 
+async function postApi(path, payload) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if (!res.ok || data.ok === false) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function setText(id, value) {
+  const node = document.getElementById(id);
+  if (node) node.textContent = fmt(value);
+}
+
+function setPill(id, text, ok, warn = false) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  node.textContent = text;
+  node.className = warn ? 'pill warn' : pillCls(ok);
+}
+
+function rowHtml(cells) {
+  return `<tr>${cells.map(cell => `<td class="${cell.wrap ? 'wrap' : ''}">${cell.html ? cell.value : esc(cell.value)}</td>`).join('')}</tr>`;
+}
+
+function renderEmpty(tbodyId, colspan, text = '暂无记录') {
+  document.getElementById(tbodyId).innerHTML = `<tr><td class="muted" colspan="${colspan}">${esc(text)}</td></tr>`;
+}
+
+function filterTable(tableId, query) {
+  const q = String(query || '').trim().toLowerCase();
+  document.querySelectorAll(`#${tableId} tr`).forEach(row => {
+    row.style.display = !q || row.textContent.toLowerCase().includes(q) ? '' : 'none';
+  });
+}
+
 async function loadStatus() {
   const data = await api('/api/status');
-  document.getElementById('heartbeatStatus').textContent = data.heartbeat_ok ? '正常' : '异常';
-  document.getElementById('heartbeatStatus').className = cls(data.heartbeat_ok);
-  document.getElementById('heartbeatTime').textContent = data.heartbeat || '-';
-  document.getElementById('todayTopup').textContent = `${data.today_topup_amount || 0} RUB`;
-  document.getElementById('todayActions').textContent = data.today_topup_count || 0;
-  document.getElementById('campaignCount').textContent = `${data.enabled_campaigns}/${data.total_campaigns}`;
+  setText('todayTopup', rub(data.today_topup_amount));
+  setText('todayTopupSub', `${data.today_topup_count || 0} 次`);
+  setText('todayTopupCount', data.today_topup_count || 0);
+  setText('todayBidActions', data.today_bid_action_count || 0);
+  setText('campaignCount', `${data.enabled_campaigns}/${data.total_campaigns}`);
+  setText('campaignSub', '启用 / 全部');
+  setText('failedCount', data.recent_failures.length);
+  setText('riskCount', data.high_risk_actions.length);
+  setPill('budgetChip', `预算任务 ${data.budget_heartbeat.ok ? '正常' : '异常'}`, data.budget_heartbeat.ok);
+  setPill('bidChip', `出价任务 ${data.bid_heartbeat.ok ? '正常' : '异常'}`, data.bid_heartbeat.ok);
+  setPill('budgetTaskPill', data.budget_heartbeat.ok ? '正常' : '异常', data.budget_heartbeat.ok);
+  setPill('bidTaskPill', data.bid_heartbeat.ok ? '正常' : '异常', data.bid_heartbeat.ok);
+  setPill('tokenChip', data.token_configured ? 'Token 已配置' : 'Token 未配置', data.token_configured);
+  setPill('configMode', data.dry_run ? '预算 dry-run' : '预算 live', data.dry_run, !data.dry_run);
+  setPill('applyPill', data.allow_apply_all_campaigns ? '允许全量 apply' : '禁止全量 apply', !data.allow_apply_all_campaigns, data.allow_apply_all_campaigns);
+  setPill('bidModePill', data.allow_apply_all_campaigns ? 'apply all 已允许' : 'monitor-only 默认', !data.allow_apply_all_campaigns, data.allow_apply_all_campaigns);
+  setText('budgetHeartbeat', data.budget_heartbeat.value);
+  setText('budgetHeartbeatAge', secondsText(data.budget_heartbeat.age_seconds));
+  setText('budgetHeartbeatLimit', secondsText(data.budget_heartbeat.threshold_seconds));
+  setText('bidHeartbeat', data.bid_heartbeat.value);
+  setText('bidHeartbeatAge', secondsText(data.bid_heartbeat.age_seconds));
+  setText('bidHeartbeatLimit', secondsText(data.bid_heartbeat.threshold_seconds));
+  setText('dryRunState', data.dry_run ? 'dry_run=true' : 'dry_run=false');
+  setText('applyAllState', String(data.allow_apply_all_campaigns));
+  setText('tokenState', data.token_source || '-');
+  renderFailures(data.recent_failures);
+  renderRisks(data.high_risk_actions);
+}
+
+function renderFailures(rows) {
+  if (!rows.length) return renderEmpty('recentFailureRows', 5);
+  document.getElementById('recentFailureRows').innerHTML = rows.map(r => rowHtml([
+    {value:r.checked_at}, {value:sourceText(r.source)}, {value:r.campaign_id}, {value:failureActionText(r.action)}, {value:messageText(r.message), wrap:true}
+  ])).join('');
+}
+
+function renderRisks(rows) {
+  if (!rows.length) return renderEmpty('riskRows', 4);
+  document.getElementById('riskRows').innerHTML = rows.map(r => rowHtml([
+    {value:r.created_at || r.checked_at}, {value:actionText(r.action_type || r.action)}, {value:r.campaign_id}, {value:statusValueText(r.status || r.success)}
+  ])).join('');
 }
 
 async function loadCampaigns() {
   const data = await api('/api/campaigns');
-  const rows = document.getElementById('campaignRows');
-  rows.innerHTML = '';
-  for (const r of data.rows) {
-    const tr = document.createElement('tr');
+  const rows = data.rows || [];
+  if (!rows.length) return renderEmpty('campaignRows', 12);
+  document.getElementById('campaignRows').innerHTML = rows.map(r => {
     const enabled = r.enabled !== false;
-    tr.innerHTML = `
-      <td>${r.campaign_id}</td>
-      <td><span class="${enabled ? 'ok' : 'bad'}">${enabled ? '是' : '否'}</span></td>
-      <td class="wrap">${fmt(r.configured_name)}</td>
-      <td>${fmt(r.skus)}</td>
-      <td>${statusText(r.status)}</td>
-      <td>${stockText(r)}</td>
-      <td>${fmt(r.budget_total)}</td>
-      <td>${fmt(r.spend)}</td>
-      <td>${fmt(r.order_sum)}</td>
-      <td>${fmt(r.spend_share_pct)}</td>
-      <td>${decisionText(r.decision)}</td>
-      <td class="wrap">${reasonText(r.blockers)}</td>
-      <td>
-        <button class="${enabled ? 'disable' : 'enable'}" onclick="toggleCampaign(${r.campaign_id}, ${!enabled})">${enabled ? '停用' : '启用'}</button>
-        <button class="danger" onclick="deleteCampaign(${r.campaign_id})">删除</button>
-      </td>`;
-    rows.appendChild(tr);
-  }
+    const canStart = Boolean(r.auto_start_zero_budget);
+    const startBadge = `<button type="button" class="status-button ${canStart ? 'allow' : 'block'}" title="只读状态，不会启动广告" onclick="event.preventDefault()">${canStart ? '允许' : '禁止'}</button>`;
+    return rowHtml([
+      {value:r.campaign_id}, {value:enabled ? '是' : '否', html:true},
+      {value:r.configured_name, wrap:true}, {value:statusText(r.status)}, {value:r.budget_total},
+      {value:r.spend}, {value:r.order_sum}, {value:r.spend_share_pct}, {value:stockText(r)},
+      {value:startBadge, html:true}, {value:decisionText(r.decision)}, {value:reasonText(r.blockers), wrap:true}
+    ]).replace(enabled ? '<td>是</td>' : '<td>否</td>', enabled ? '<td><span class="ok">是</span></td>' : '<td><span class="bad">否</span></td>');
+  }).join('');
+  filterTable('campaignRows', document.getElementById('budgetFilter').value);
 }
 
 async function loadActions() {
-  const data = await api('/api/actions?limit=100');
-  const rows = document.getElementById('actionRows');
-  rows.innerHTML = '';
-  for (const r of data.rows) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${fmt(r.checked_at)}</td><td>${r.campaign_id}</td><td class="wrap">${fmt(r.campaign_name)}</td><td>${actionText(r.action)}</td><td>${fmt(r.amount)}</td><td class="${r.success === 'true' ? 'ok' : 'bad'}">${successText(r.success)}</td><td class="wrap">${reasonText(r.message)}</td>`;
-    rows.appendChild(tr);
-  }
+  const data = await api('/api/actions?limit=120');
+  if (!data.rows.length) return renderEmpty('actionRows', 7);
+  document.getElementById('actionRows').innerHTML = data.rows.map(r => rowHtml([
+    {value:r.checked_at}, {value:r.campaign_id}, {value:r.campaign_name, wrap:true}, {value:actionText(r.action)},
+    {value:r.amount}, {value:successText(r.success)}, {value:messageText(r.message), wrap:true}
+  ])).join('');
 }
 
 async function loadHistory() {
   const date = document.getElementById('historyDate').value;
   const data = await api('/api/history' + (date ? `?date=${date}` : ''));
-  const rows = document.getElementById('historyRows');
-  rows.innerHTML = '';
-  for (const r of data.rows) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${r.date}</td><td>${r.campaign_id}</td><td class="wrap">${fmt(r.configured_name)}</td><td>${fmt(r.skus)}</td><td>${stockText(r)}</td><td>${fmt(r.budget_total)}</td><td>${fmt(r.spend)}</td><td>${fmt(r.order_sum)}</td><td>${fmt(r.orders)}</td><td>${fmt(r.spend_share_pct)}</td><td>${decisionText(r.decision)}</td><td class="wrap">${reasonText(r.blockers)}</td>`;
-    rows.appendChild(tr);
+  if (!data.rows.length) return renderEmpty('historyRows', 12);
+  document.getElementById('historyRows').innerHTML = data.rows.map(r => rowHtml([
+    {value:r.date}, {value:r.campaign_id}, {value:r.configured_name, wrap:true}, {value:r.skus},
+    {value:stockText(r)}, {value:r.budget_total}, {value:r.spend}, {value:r.order_sum},
+    {value:r.orders}, {value:r.spend_share_pct}, {value:decisionText(r.decision)}, {value:reasonText(r.blockers), wrap:true}
+  ])).join('');
+}
+
+async function loadBids() {
+  const data = await api('/api/bids?limit=400');
+  state.bids = data.rows || [];
+  const campaignIds = [...new Set(state.bids.map(r => String(r.campaign_id)))];
+  if (!state.selectedBidCampaignId || !campaignIds.includes(String(state.selectedBidCampaignId))) {
+    state.selectedBidCampaignId = campaignIds[0] || null;
   }
+  renderBidCampaigns();
+  renderBids();
+}
+
+function groupBidCampaigns() {
+  const groups = new Map();
+  for (const row of state.bids) {
+    const id = String(row.campaign_id);
+    if (!groups.has(id)) {
+      groups.set(id, {
+        campaign_id: row.campaign_id, campaign_name: row.campaign_name, latest: row.checked_at,
+        search: 0, recommendations: 0, changes: 0, disableCandidates: 0, effectAlerts: 0, monitorOnly: true
+      });
+    }
+    const group = groups.get(id);
+    if (String(row.checked_at || '') > String(group.latest || '')) group.latest = row.checked_at;
+    if (row.placement === 'search') group.search += 1;
+    if (row.placement === 'recommendations') group.recommendations += 1;
+    if (row.decision === 'change') group.changes += 1;
+    if (isDisableCandidate(row)) group.disableCandidates += 1;
+    if (hasEffectAlert(row)) group.effectAlerts += 1;
+    if (row.dry_run !== 'true') group.monitorOnly = false;
+  }
+  return [...groups.values()].sort((a, b) => String(b.latest || '').localeCompare(String(a.latest || '')));
+}
+
+function renderBidCampaigns() {
+  const groups = groupBidCampaigns();
+  if (!groups.length) {
+    renderEmpty('bidCampaignRows', 10);
+    setText('selectedBidTitle', '计划详情');
+    return;
+  }
+  document.getElementById('bidCampaignRows').innerHTML = groups.map(group => {
+    const active = String(group.campaign_id) === String(state.selectedBidCampaignId);
+    return `<tr class="clickable-row ${active ? 'active' : ''}" onclick="selectBidCampaign('${esc(group.campaign_id)}')">
+      <td>${esc(group.campaign_id)}</td>
+      <td class="wrap">${esc(group.campaign_name)}</td>
+      <td>${esc(group.latest)}</td>
+      <td>${esc(group.search)}</td>
+      <td>${esc(group.recommendations)}</td>
+      <td>${esc(group.changes)}</td>
+      <td>${group.disableCandidates ? `<span class="status-button warn">${esc(group.disableCandidates)}</span>` : '<span class="status-button muted">0</span>'}</td>
+      <td>${group.effectAlerts ? `<span class="status-button warn">${esc(group.effectAlerts)}</span>` : '<span class="status-button muted">0</span>'}</td>
+      <td>${group.monitorOnly ? '<span class="status-button allow">是</span>' : '<span class="status-button block">否</span>'}</td>
+      <td><button class="secondary mini-button" onclick="event.stopPropagation(); selectBidCampaign('${esc(group.campaign_id)}')">进入</button></td>
+    </tr>`;
+  }).join('');
+  filterTable('bidCampaignRows', document.getElementById('bidCampaignFilter').value);
+}
+
+function selectBidCampaign(campaignId) {
+  state.selectedBidCampaignId = String(campaignId);
+  renderBidCampaigns();
+  renderBids();
+  renderBidActions();
+}
+
+function selectedBidRows() {
+  const placement = document.getElementById('placementFilter').value;
+  return state.bids.filter(r => String(r.campaign_id) === String(state.selectedBidCampaignId) && (!placement || r.placement === placement));
+}
+
+function renderBids() {
+  const rows = selectedBidRows();
+  if (!rows.length) return renderEmpty('bidRows', 19);
+  const first = rows[0];
+  setText('selectedBidTitle', `${first.campaign_id} · ${first.campaign_name || '计划详情'}`);
+  document.getElementById('bidRows').innerHTML = rows.map(r => {
+    const effect = bidEffectFor(r);
+    return rowHtml([
+      {value:r.checked_at}, {value:r.campaign_id}, {value:r.campaign_name, wrap:true}, {value:r.nm_id},
+      {value:r.placement}, {value:r.norm_query || r.placement, wrap:true}, {value:r.current_bid},
+      {value:r.r50}, {value:r.r61}, {value:r.r76}, {value:r.target_bid}, {value:decisionText(r.decision)},
+      {value:r.grade}, {value:targetBandFor(r)}, {value:effectStatusBadge(effect), html:true},
+      {value:effect && effect.score !== undefined ? effect.score : '-'},
+      {value:effect && effect.reason ? reasonText(effect.reason) : '-', wrap:true},
+      {value:reasonText(r.reason), wrap:true}, {value:r.dry_run === 'true' ? 'monitor-only' : 'apply'}
+    ]);
+  }).join('');
+  filterTable('bidRows', document.getElementById('bidFilter').value);
+}
+
+async function loadBidActions() {
+  const data = await api('/api/bid-actions?limit=200');
+  state.bidActions = data.rows || [];
+  renderBidActions();
+}
+
+function renderBidActions() {
+  const rows = state.bidActions.filter(r => !state.selectedBidCampaignId || String(r.campaign_id) === String(state.selectedBidCampaignId));
+  if (!rows.length) return renderEmpty('bidActionRows', 13);
+  document.getElementById('bidActionRows').innerHTML = rows.map(r => rowHtml([
+    {value:r.checked_at}, {value:r.rule_name}, {value:actionText(r.action)}, {value:r.campaign_id}, {value:r.campaign_name, wrap:true},
+    {value:r.nm_id}, {value:r.norm_query || r.placement, wrap:true}, {value:r.previous_bid},
+    {value:r.new_bid}, {value:targetBandFromMessage(r.message)}, {value:r.delta}, {value:successText(r.success)}, {value:messageText(r.message), wrap:true}
+  ])).join('');
+  filterTable('bidActionRows', document.getElementById('bidActionFilter').value);
+}
+
+async function loadAudit() {
+  const data = await api('/api/audit?limit=240');
+  state.audit = data.rows || [];
+  if (!state.audit.length) {
+    renderEmpty('auditRows', 11);
+    renderEmpty('configAuditRows', 5);
+    return;
+  }
+  document.getElementById('auditRows').innerHTML = state.audit.map(auditRow).join('');
+  filterTable('auditRows', document.getElementById('auditFilter').value);
+  const configRows = state.audit.filter(r => String(r.action_type || r.action || '').includes('config') || String(r.action_type || '').includes('whitelist'));
+  if (!configRows.length) renderEmpty('configAuditRows', 5);
+  else document.getElementById('configAuditRows').innerHTML = configRows.map(r => rowHtml([
+    {value:r.created_at || r.checked_at}, {value:r.action_type || r.action}, {value:r.status || successText(r.success)},
+    {value:r.approval_status || '-'}, {value:r.requested_value_json || r.message, wrap:true}
+  ])).join('');
+}
+
+function auditRow(r) {
+  return rowHtml([
+    {value:r.created_at || r.checked_at}, {value:r.source}, {value:r.action_type || r.action},
+    {value:r.campaign_id}, {value:r.nm_id}, {value:r.placement}, {value:r.norm_query, wrap:true},
+    {value:r.status || successText(r.success)}, {value:r.approval_status || '-'}, {value:r.dry_run},
+    {value:r.requested_value_json || r.final_value_json || r.message, wrap:true}
+  ]);
+}
+
+async function loadConfigSummary() {
+  const data = await api('/api/config-summary');
+  setPill('configValidation', data.validation.ok ? '配置校验通过' : '配置异常', data.validation.ok);
+  if (!data.validation.ok) setText('configValidation', data.validation.error);
+  renderKv('budgetRules', data.budget_rules);
+  renderKv('bidRules', data.bid_rules);
+  renderKv('safetyRules', data.safety);
+  if (!data.campaigns.length) renderEmpty('configCampaignRows', 4);
+  else document.getElementById('configCampaignRows').innerHTML = data.campaigns.map(r => rowHtml([
+    {value:r.id}, {value:r.name, wrap:true}, {value:r.enabled ? '是' : '否'}, {value:r.auto_start_zero_budget ? '是' : '否'}
+  ])).join('');
+}
+
+function renderKv(id, data) {
+  const node = document.getElementById(id);
+  node.innerHTML = Object.entries(data || {}).map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join('');
+}
+
+function openAddCampaignModal() {
+  document.getElementById('configMessage').textContent = '';
+  document.getElementById('newCampaignId').value = '';
+  document.getElementById('newCampaignName').value = '';
+  document.getElementById('newAutoStart').checked = true;
+  document.getElementById('addCampaignModal').classList.add('open');
+  document.getElementById('newCampaignId').focus();
+}
+
+function closeAddCampaignModal() {
+  document.getElementById('addCampaignModal').classList.remove('open');
 }
 
 async function addCampaign() {
   const msg = document.getElementById('configMessage');
-  msg.textContent = '保存中...';
+  msg.textContent = '正在验证并保存...';
   try {
-    const body = {
-      id: Number(document.getElementById('newCampaignId').value),
-      name: document.getElementById('newCampaignName').value,
-      auto_start_zero_budget: document.getElementById('newAutoStart').checked
-    };
-    await api('/api/campaigns/add', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-    msg.textContent = '已保存，下一轮监控自动生效';
-    document.getElementById('newCampaignId').value = '';
-    document.getElementById('newCampaignName').value = '';
+    const campaignId = Number(document.getElementById('newCampaignId').value);
+    const name = document.getElementById('newCampaignName').value;
+    const autoStart = document.getElementById('newAutoStart').checked;
+    await postApi('/api/campaigns/add', {id: campaignId, name, auto_start_zero_budget: autoStart});
+    msg.textContent = '已添加，并写入配置修改审计';
     await loadAll();
-  } catch (e) { msg.textContent = e.message; }
+    setTimeout(closeAddCampaignModal, 500);
+  } catch (err) {
+    msg.textContent = err.message;
+  }
 }
 
-async function toggleCampaign(id, enabled) {
-  await api('/api/campaigns/update', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id, enabled})});
-  await loadAll();
-}
-
-async function deleteCampaign(id) {
-  if (!confirm(`确认删除白名单计划 ${id}？`)) return;
-  await api('/api/campaigns/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id})});
-  await loadAll();
+function switchView(id) {
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === id));
+  document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('active', b.dataset.view === id));
+  const labels = {overview:'首页总览', budget:'预算维护', bids:'出价监控', audit:'统一审计', config:'配置状态'};
+  setText('pageTitle', labels[id] || '首页总览');
 }
 
 async function loadAll() {
-  await Promise.all([loadStatus(), loadCampaigns(), loadActions(), loadHistory()]);
-  document.getElementById('lastRefresh').textContent = new Date().toLocaleTimeString();
+  await Promise.all([loadStatus(), loadCampaigns(), loadActions(), loadHistory(), loadBids(), loadBidActions(), loadAudit(), loadConfigSummary()]);
+  setText('lastRefresh', new Date().toLocaleTimeString());
 }
 
+document.querySelectorAll('.nav button').forEach(button => button.addEventListener('click', () => switchView(button.dataset.view)));
+document.querySelectorAll('[data-filter-table]').forEach(input => input.addEventListener('input', () => filterTable(input.dataset.filterTable, input.value)));
 document.getElementById('historyDate').valueAsDate = new Date();
-loadAll();
-setInterval(loadAll, 15000);
+loadAll().catch(err => console.error(err));
+setInterval(() => loadAll().catch(err => console.error(err)), 15000);
 </script>
 </body>
 </html>"""
 
 
 def db_connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(DB_PATH, timeout=10)
     db.row_factory = sqlite3.Row
     return db
@@ -310,6 +904,46 @@ def save_config(config: dict) -> None:
     write_config_atomic(config, CONFIG_PATH, ROOT / "logs" / "config_backups")
 
 
+def record_config_change(
+    action_type: str,
+    campaign_id: int | None,
+    previous_value: dict | None,
+    requested_value: dict | None,
+    reason: str,
+) -> None:
+    with db_connect() as db:
+        request_id = record_action_request(
+            db,
+            ActionRequest(
+                action_type=action_type,
+                source="web",
+                requested_by="local_user",
+                scope_type="campaign_whitelist",
+                scope_id=str(campaign_id or ""),
+                campaign_id=campaign_id,
+                previous_value_json=previous_value,
+                requested_value_json=requested_value,
+                reason=reason,
+                rule_name="config_service",
+                dry_run=False,
+                requires_approval=False,
+                approval_status="not_required",
+            ),
+            status="applied",
+        )
+        record_audit_event(
+            db,
+            AuditEvent(
+                action_request_id=request_id,
+                event_type="config_saved",
+                status="applied",
+                message=reason,
+                payload_json={"campaign_id": campaign_id, "action_type": action_type},
+                actor="web",
+            ),
+        )
+
+
 def validate_campaign_with_api(campaign_id: int) -> dict:
     load_dotenv(ROOT / ".env")
     token = os.environ.get("WB_API_TOKEN")
@@ -320,6 +954,147 @@ def validate_campaign_with_api(campaign_id: int) -> dict:
 
 def today_string() -> str:
     return datetime.now().strftime("%Y-%m-%d")
+
+
+def table_exists(db: sqlite3.Connection, table_name: str) -> bool:
+    row = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def heartbeat_info(path: Path, threshold_seconds: int) -> dict:
+    value = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+    age = int(time.time() - path.stat().st_mtime) if path.exists() else None
+    return {
+        "value": value,
+        "age_seconds": age,
+        "threshold_seconds": threshold_seconds,
+        "ok": age is not None and age <= threshold_seconds,
+    }
+
+
+def token_status() -> tuple[bool, str]:
+    if os.environ.get("WB_API_TOKEN"):
+        return True, "环境变量"
+    env_path = ROOT / ".env"
+    if not env_path.exists():
+        return False, "未配置"
+    try:
+        with env_path.open("r", encoding="utf-8-sig") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                key, value = stripped.split("=", 1)
+                if key.strip() == "WB_API_TOKEN" and value.strip().strip('"').strip("'"):
+                    return True, ".env"
+    except OSError:
+        return False, ".env 读取失败"
+    return False, "未配置"
+
+
+def sorted_recent(rows: list[dict], limit: int) -> list[dict]:
+    def key(row: dict) -> str:
+        return str(row.get("created_at") or row.get("checked_at") or "")
+
+    return sorted(rows, key=key, reverse=True)[:limit]
+
+
+def recent_failures(limit: int = 8) -> list[dict]:
+    if not DB_PATH.exists():
+        return []
+    rows: list[dict] = []
+    with db_connect() as db:
+        if table_exists(db, "actions"):
+            budget_rows = db.execute(
+                """
+                SELECT checked_at, 'budget' AS source, campaign_id, action, message
+                FROM actions
+                WHERE COALESCE(success, '') != 'true'
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            rows.extend(rows_to_dicts(budget_rows))
+        if table_exists(db, "bid_actions"):
+            bid_rows = db.execute(
+                """
+                SELECT checked_at, 'bid' AS source, campaign_id, action, message
+                FROM bid_actions
+                WHERE COALESCE(success, '') != 'true'
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            rows.extend(rows_to_dicts(bid_rows))
+        if table_exists(db, "system_events"):
+            event_rows = db.execute(
+                """
+                SELECT checked_at, 'system' AS source, '' AS campaign_id, level AS action, message
+                FROM system_events
+                WHERE level IN ('warning', 'error')
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            rows.extend(rows_to_dicts(event_rows))
+    return sorted_recent(rows, limit)
+
+
+def high_risk_actions(limit: int = 8) -> list[dict]:
+    if not DB_PATH.exists():
+        return []
+    rows: list[dict] = []
+    with db_connect() as db:
+        if table_exists(db, "action_requests"):
+            request_rows = db.execute(
+                """
+                SELECT created_at, source, action_type, campaign_id, nm_id, placement,
+                       norm_query, status, approval_status, dry_run, requested_value_json
+                FROM action_requests
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            rows.extend(rows_to_dicts(request_rows))
+        if table_exists(db, "actions"):
+            budget_rows = db.execute(
+                """
+                SELECT checked_at, 'legacy_budget' AS source,
+                       CASE
+                         WHEN action = 'topup' THEN 'budget_topup'
+                         WHEN action LIKE 'start%' THEN 'campaign_start'
+                         ELSE action
+                       END AS action_type,
+                       campaign_id, '' AS nm_id, '' AS placement, '' AS norm_query,
+                       success AS status, '' AS approval_status, dry_run, message AS requested_value_json
+                FROM actions
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            rows.extend(rows_to_dicts(budget_rows))
+        if table_exists(db, "bid_actions"):
+            bid_rows = db.execute(
+                """
+                SELECT checked_at, 'legacy_bid' AS source, action AS action_type,
+                       campaign_id, nm_id, placement, norm_query, success AS status,
+                       '' AS approval_status, dry_run, message AS requested_value_json
+                FROM bid_actions
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            rows.extend(rows_to_dicts(bid_rows))
+    return sorted_recent(rows, limit)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -363,6 +1138,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.handle_history(parsed.query)
             elif parsed.path == "/api/config":
                 self.send_json({"ok": True, "config": read_config(CONFIG_PATH)})
+            elif parsed.path == "/api/bids":
+                self.handle_bids(parsed.query)
+            elif parsed.path == "/api/bid-actions":
+                self.handle_bid_actions(parsed.query)
+            elif parsed.path == "/api/audit":
+                self.handle_audit(parsed.query)
+            elif parsed.path == "/api/config-summary":
+                self.handle_config_summary()
             else:
                 self.send_json({"ok": False, "error": "not found"}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
@@ -386,40 +1169,63 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def handle_status(self) -> None:
         config = read_config(CONFIG_PATH)
-        heartbeat = HEARTBEAT_PATH.read_text(encoding="utf-8").strip() if HEARTBEAT_PATH.exists() else ""
-        heartbeat_age = None
-        if HEARTBEAT_PATH.exists():
-            heartbeat_age = int(time.time() - HEARTBEAT_PATH.stat().st_mtime)
         threshold = int(config.get("rules", {}).get("heartbeat_stale_seconds", 600))
+        bid_threshold = int(config.get("bid_automation", {}).get("heartbeat_stale_seconds", 2700))
         today = today_string()
         amount = 0
         count = 0
+        bid_action_count = 0
         if DB_PATH.exists():
             with db_connect() as db:
-                row = db.execute(
-                    """
-                    SELECT COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS count
-                    FROM actions
-                    WHERE action_date = ?
-                      AND action = 'topup'
-                      AND success = 'true'
-                      AND dry_run = 'false'
-                    """,
-                    (today,),
-                ).fetchone()
-                amount = row["amount"]
-                count = row["count"]
+                if table_exists(db, "actions"):
+                    row = db.execute(
+                        """
+                        SELECT COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS count
+                        FROM actions
+                        WHERE action_date = ?
+                          AND action = 'topup'
+                          AND success = 'true'
+                          AND dry_run = 'false'
+                        """,
+                        (today,),
+                    ).fetchone()
+                    amount = row["amount"]
+                    count = row["count"]
+                if table_exists(db, "bid_actions"):
+                    row = db.execute(
+                        """
+                        SELECT COUNT(*) AS count
+                        FROM bid_actions
+                        WHERE action_date = ?
+                          AND success = 'true'
+                          AND dry_run = 'false'
+                        """,
+                        (today,),
+                    ).fetchone()
+                    bid_action_count = row["count"]
         total_campaigns = len(config.get("campaigns", []))
         enabled_campaigns = len([c for c in config.get("campaigns", []) if c.get("enabled", True)])
+        token_configured, token_source = token_status()
+        budget_heartbeat = heartbeat_info(HEARTBEAT_PATH, threshold)
+        bid_heartbeat = heartbeat_info(BID_HEARTBEAT_PATH, bid_threshold)
         self.send_json({
             "ok": True,
-            "heartbeat": heartbeat,
-            "heartbeat_age_seconds": heartbeat_age,
-            "heartbeat_ok": heartbeat_age is not None and heartbeat_age <= threshold,
+            "heartbeat": budget_heartbeat["value"],
+            "heartbeat_age_seconds": budget_heartbeat["age_seconds"],
+            "heartbeat_ok": budget_heartbeat["ok"],
+            "budget_heartbeat": budget_heartbeat,
+            "bid_heartbeat": bid_heartbeat,
             "today_topup_amount": amount,
             "today_topup_count": count,
+            "today_bid_action_count": bid_action_count,
             "total_campaigns": total_campaigns,
             "enabled_campaigns": enabled_campaigns,
+            "dry_run": bool(config.get("dry_run")),
+            "allow_apply_all_campaigns": bool(config.get("bid_automation", {}).get("allow_apply_all_campaigns", False)),
+            "token_configured": token_configured,
+            "token_source": token_source,
+            "recent_failures": recent_failures(),
+            "high_risk_actions": high_risk_actions(),
         })
 
     def handle_campaigns(self) -> None:
@@ -447,6 +1253,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "rows": []})
             return
         with db_connect() as db:
+            if not table_exists(db, "actions"):
+                self.send_json({"ok": True, "rows": []})
+                return
             rows = db.execute(
                 """
                 SELECT checked_at, campaign_id, campaign_name, action, amount, success, message
@@ -465,6 +1274,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "rows": []})
             return
         with db_connect() as db:
+            if not table_exists(db, "daily_campaign_history"):
+                self.send_json({"ok": True, "rows": []})
+                return
             rows = db.execute(
                 """
                 SELECT date, campaign_id, configured_name, skus, quantity, quantity_full, budget_total, spend,
@@ -476,6 +1288,127 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 (day,),
             ).fetchall()
         self.send_json({"ok": True, "rows": rows_to_dicts(rows)})
+
+    def handle_bids(self, query: str) -> None:
+        params = parse_qs(query)
+        limit = min(int(params.get("limit", ["300"])[0]), 1000)
+        if not DB_PATH.exists():
+            self.send_json({"ok": True, "rows": []})
+            return
+        with db_connect() as db:
+            if not table_exists(db, "bid_checks"):
+                self.send_json({"ok": True, "rows": []})
+                return
+            rows = db.execute(
+                """
+                SELECT checked_at, date, rule_name, campaign_id, campaign_name, nm_id, placement,
+                       norm_query, current_bid, target_bid, delta, score, grade, decision, reason,
+                       r50, r61, r76, search_competitive, search_leader, search_top2, stats_json, dry_run
+                FROM bid_checks
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        self.send_json({"ok": True, "rows": rows_to_dicts(rows)})
+
+    def handle_bid_actions(self, query: str) -> None:
+        params = parse_qs(query)
+        limit = min(int(params.get("limit", ["200"])[0]), 1000)
+        if not DB_PATH.exists():
+            self.send_json({"ok": True, "rows": []})
+            return
+        with db_connect() as db:
+            if not table_exists(db, "bid_actions"):
+                self.send_json({"ok": True, "rows": []})
+                return
+            rows = db.execute(
+                """
+                SELECT action_date, checked_at, rule_name, campaign_id, campaign_name, nm_id,
+                       placement, norm_query, action, previous_bid, new_bid, delta, dry_run,
+                       success, message
+                FROM bid_actions
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        self.send_json({"ok": True, "rows": rows_to_dicts(rows)})
+
+    def handle_audit(self, query: str) -> None:
+        params = parse_qs(query)
+        limit = min(int(params.get("limit", ["200"])[0]), 1000)
+        rows = high_risk_actions(limit)
+        self.send_json({"ok": True, "rows": rows})
+
+    def handle_config_summary(self) -> None:
+        config = read_config(CONFIG_PATH)
+        validation = {"ok": True, "error": ""}
+        try:
+            validate_config(config)
+        except (ConfigValidationError, ValueError) as exc:
+            validation = {"ok": False, "error": str(exc)}
+
+        rules = config.get("rules", {})
+        bid_rules = config.get("bid_automation", {})
+        token_configured, token_source = token_status()
+        summary = {
+            "ok": True,
+            "validation": validation,
+            "budget_rules": {
+                "单次充值": rules.get("topup_amount", "-"),
+                "余额触发线": rules.get("budget_trigger_lt", "-"),
+                "库存阈值": rules.get("stock_min", "-"),
+                "付费占比阈值": f"{rules.get('spend_share_lt_pct', '-')}%",
+                "无订单消耗上限": rules.get("no_order_spend_plus_topup_lt", "-"),
+                "账户每日上限": rules.get("account_daily_topup_limit", "-"),
+                "单计划每日上限": rules.get("campaign_daily_topup_limit", "-"),
+                "单计划每日次数": rules.get("campaign_daily_topup_count_limit", "-"),
+            },
+            "bid_rules": {
+                "监控间隔": f"{bid_rules.get('monitor_interval_seconds', '-')}s",
+                "关键词最低出价": bid_rules.get("keyword_min_bid", "-"),
+                "关键词冷却": f"{bid_rules.get('keyword_cooldown_seconds', '-')}s",
+                "关键词每日次数": bid_rules.get("keyword_daily_change_limit", "-"),
+                "关键词写价间隔": f"{bid_rules.get('keyword_write_delay_seconds', '-')}s",
+                "关键词提前调整": f"{bid_rules.get('keyword_early_adjustment_min_delta', '-')}/{bid_rules.get('keyword_early_adjustment_min_pct', '-')}%",
+                "B词R76最低分": bid_rules.get("keyword_b_r76_min_score", "-"),
+                "C词R61最低分": bid_rules.get("keyword_c_r61_min_score", "-"),
+                "效果评分开关": str(bool(bid_rules.get("keyword_effect_enabled", False))),
+                "效果观察窗口": f"{bid_rules.get('keyword_effect_min_hours', '-')}h",
+                "降档锁定时间": f"{bid_rules.get('keyword_effect_lockout_hours', '-')}h",
+                "效果最低点击": bid_rules.get("keyword_effect_min_clicks", "-"),
+                "A/B/C/D效果点击": (
+                    f"{bid_rules.get('keyword_effect_a_r76_min_clicks', '-')}/"
+                    f"{bid_rules.get('keyword_effect_b_r76_min_clicks', '-')}/"
+                    f"{bid_rules.get('keyword_effect_c_r61_min_clicks', '-')}/"
+                    f"{bid_rules.get('keyword_effect_d_r50_min_clicks', '-')}"
+                ),
+                "关键词禁用开关": str(bool(bid_rules.get("keyword_disable_enabled", False))),
+                "禁用最低浏览/点击": f"{bid_rules.get('keyword_disable_min_views', '-')}/{bid_rules.get('keyword_disable_min_clicks', '-')}",
+                "推荐位步长": bid_rules.get("recommendation_step", "-"),
+                "推荐位最大步长": bid_rules.get("recommendation_max_step", "-"),
+                "推荐位每日次数": bid_rules.get("recommendation_daily_change_limit", "-"),
+            },
+            "safety": {
+                "预算 dry_run": str(bool(config.get("dry_run"))),
+                "允许 apply 全部计划": str(bool(bid_rules.get("allow_apply_all_campaigns", False))),
+                "Token 状态": token_source if token_configured else "未配置",
+                "预算心跳阈值": f"{rules.get('heartbeat_stale_seconds', '-')}s",
+                "出价心跳阈值": "2700s",
+                "配置文件": str(CONFIG_PATH.name),
+            },
+            "campaigns": [
+                {
+                    "id": item.get("id"),
+                    "name": item.get("name", ""),
+                    "enabled": item.get("enabled", True),
+                    "auto_start_zero_budget": item.get("auto_start_zero_budget", False),
+                }
+                for item in config.get("campaigns", [])
+            ],
+        }
+        self.send_json(summary)
 
     def handle_add_campaign(self) -> None:
         body = read_json_body(self)
@@ -497,6 +1430,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "auto_start_zero_budget": bool(body.get("auto_start_zero_budget", True)),
         })
         save_config(config)
+        record_config_change(
+            "campaign_whitelist_add",
+            campaign_id,
+            None,
+            config["campaigns"][-1],
+            "web_add_campaign_whitelist",
+        )
         self.send_json({"ok": True, "campaign": config["campaigns"][-1]})
 
     def handle_update_campaign(self) -> None:
@@ -506,6 +1446,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         for campaign in config.get("campaigns", []):
             if int(campaign["id"]) != campaign_id:
                 continue
+            previous = dict(campaign)
             if "enabled" in body:
                 campaign["enabled"] = bool(body["enabled"])
             if "auto_start_zero_budget" in body:
@@ -513,6 +1454,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if "name" in body and str(body["name"]).strip():
                 campaign["name"] = str(body["name"]).strip()
             save_config(config)
+            record_config_change(
+                "campaign_whitelist_update",
+                campaign_id,
+                previous,
+                dict(campaign),
+                "web_update_campaign_whitelist",
+            )
             self.send_json({"ok": True, "campaign": campaign})
             return
         raise ValueError("计划不在白名单里")
@@ -522,10 +1470,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
         campaign_id = int(body.get("id") or 0)
         config = read_config(CONFIG_PATH)
         before = len(config.get("campaigns", []))
+        deleted = next((dict(c) for c in config.get("campaigns", []) if int(c["id"]) == campaign_id), None)
         config["campaigns"] = [c for c in config.get("campaigns", []) if int(c["id"]) != campaign_id]
         if len(config["campaigns"]) == before:
             raise ValueError("计划不在白名单里")
         save_config(config)
+        record_config_change(
+            "campaign_whitelist_delete",
+            campaign_id,
+            deleted,
+            None,
+            "web_delete_campaign_whitelist",
+        )
         self.send_json({"ok": True})
 
 
