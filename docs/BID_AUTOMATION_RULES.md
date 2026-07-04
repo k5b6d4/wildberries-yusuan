@@ -314,10 +314,10 @@ Confirmed locally on 2026-06-30 for manual CPM campaigns:
 
 Use small controlled bid tests based on recommendation-placement performance. Do not chase search recommendation prices.
 
-- Adjust at most 2 times per day per campaign/nm recommendation placement.
+- Recommendation placement is currently in price-discovery mode. `recommendation_daily_change_limit = 0` means no daily count limit.
 - Each adjustment must be no more than `60 RUB` up or down.
 - Default adjustment step should be smaller than the maximum, for example `20-30 RUB`; use `60 RUB` only when evidence is strong.
-- Never change recommendation bid more often than every 6 hours.
+- Never change recommendation bid more often than every 2 hours.
 - If data is weak or attribution is unclear, hold the bid rather than changing it.
 
 ### Recommendation Performance Inputs
@@ -383,7 +383,8 @@ Hold the bid when:
 ### Guardrails
 
 - Per-change absolute limit: `60 RUB`.
-- Per-day change count limit: 2.
+- Per-day change count limit: unlimited in the current price-discovery mode (`0` in config means no daily limit).
+- Cooldown: 2 hours per campaign/nm recommendation placement.
 - Per-keyword/search bid automation must stay separate from recommendation-placement automation.
 - Do not use search keyword `R76` to raise recommendation-placement bids.
 - During `01:00-06:00` low traffic, do not automatically increase recommendation-placement bids. If the controlled experiment direction is down, a small decrease is still allowed.

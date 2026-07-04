@@ -81,10 +81,11 @@ The local dashboard is a single-page app with these sections:
 - Overview;
 - Budget Monitor;
 - Bid Monitor;
-- Action Audit;
 - Config Status.
 
 Bid action records belong under Bid Monitor, not as a separate top-level page. This keeps recommendation context and submitted bid action history in the same operator workflow.
+
+High-risk audit records are display-only. They should appear as compact summaries in Overview and as config-change audit records in Config Status, not as a separate top-level navigation page.
 
 ### Overview
 
@@ -129,7 +130,8 @@ Suggested fields:
 
 Current UI notes:
 
-- The `allow start` column is a read-only status button with color differentiation.
+- The Budget Monitor enable button toggles the campaign whitelist `enabled` state.
+- A disabled whitelist campaign renders this control as `禁用`.
 - The button must not call campaign-start functions.
 - Blocking reasons and decisions are translated for operators when possible.
 
@@ -155,15 +157,17 @@ Suggested fields:
 Current UI notes:
 
 - Campaigns are grouped first. Each campaign row is clickable and opens its bid detail section.
-- Campaign grouping shows search recommendation count, recommendation-placement count, change count, disable-candidate count, effect-alert count, and monitor-only/apply state.
-- Details show `target_band`, `bid_effect.status`, `bid_effect.score`, and `bid_effect.reason` when these fields exist in stored `stats_json`.
+- Campaign grouping shows latest active search keyword count, latest recommendation-placement count, change count, disable-candidate count, effect-alert count, and monitor-only/apply state.
+- Details show only the latest active search keyword state per `campaign_id + nm_id + keyword`; repeated historical check rows must not appear in this table.
+- The keyword detail table shows current bid, keyword grade, current R price band derived from `current_bid` against R50/R61/R76, historical bid, latest submitted bid, `bid_effect.status`, `bid_effect.score`, `bid_effect.reason`, latest check time, latest action time, and monitor-only/apply mode.
+- Historical bid and latest submitted bid should be composed from stored `bid_actions` for the same keyword when available. The web layer may fall back to `stats_json.bid_effect.last_previous_bid`, `last_new_bid`, and `last_action_at`, but must not recalculate bid decisions.
 - Effect statuses such as pending window, low sample, downshift, waste watch, disable watch, effective, neutral, and lockout are display-only signals.
 - Disable candidates are display-only unless a backend action/audit flow explicitly allows execution.
 - Bid action records are displayed below the bid recommendation detail and include action type, old bid, submitted bid, target band, API result summary, verification result, and failure reason.
 
-### Action Audit
+### Audit Records
 
-Purpose: inspect high-risk action lifecycle.
+Purpose: inspect high-risk action lifecycle when needed without making audit logs a primary operator workflow.
 
 Suggested fields:
 
@@ -190,6 +194,12 @@ Current high-risk action families:
 - `campaign_whitelist_add`;
 - `campaign_whitelist_update`;
 - `campaign_whitelist_delete`.
+
+Current UI notes:
+
+- There is no top-level Action Audit page in Phase 1.
+- Overview may show recent high-risk actions as a compact read-only table.
+- Config Status may show config and whitelist audit records below the configuration panels.
 
 ### Reports
 
@@ -286,10 +296,11 @@ As of the current Phase 1 dashboard update:
 
 - `8787` is the formal local dashboard URL.
 - `8788` is the preview/test URL.
-- Dashboard navigation uses Overview, Budget Monitor, Bid Monitor, Action Audit, and Config Status.
+- Dashboard navigation uses Overview, Budget Monitor, Bid Monitor, and Config Status.
 - Recent failed operations are translated to Chinese operator-facing text.
-- Budget Monitor shows `allow start` as a colored read-only button.
+- Budget Monitor shows monitoring enablement as a colored config toggle button. Disabled whitelist campaigns render this control as `禁用`.
 - Bid Monitor groups rows by campaign and lets operators open each campaign detail.
+- Bid Monitor detail headers include ascending and descending sort controls.
 - Bid action records are nested inside Bid Monitor.
 - Bid Monitor reads `stats_json` so it can show target band, bid-effect status, effect score, effect reason, disable candidates, and effect alerts.
 - Config Status has a whitelist add modal and records whitelist changes through the configured service/audit path.

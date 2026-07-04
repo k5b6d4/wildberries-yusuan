@@ -65,8 +65,8 @@
     "recommendation_step": 30,
     "recommendation_max_step": 60,
     "recommendation_min_bid": 50,
-    "recommendation_cooldown_seconds": 21600,
-    "recommendation_daily_change_limit": 2,
+    "recommendation_cooldown_seconds": 7200,
+    "recommendation_daily_change_limit": 0,
     "recent_days": 7,
     "max_history_days": 30,
     "verify_delays_seconds": [
@@ -151,13 +151,13 @@
     {
       "id": 35889688,
       "name": "浴巾架 C1-50",
-      "auto_start_zero_budget": true,
+      "auto_start_zero_budget": false,
       "enabled": false
     },
     {
       "id": 35739117,
       "name": "三角篮 X1-2GG-自-推荐",
-      "auto_start_zero_budget": true,
+      "auto_start_zero_budget": false,
       "enabled": false
     }
   ]

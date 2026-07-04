@@ -202,6 +202,91 @@ class BidRuleTests(unittest.TestCase):
         self.assertEqual(plan.target_bid, 470)
         self.assertIn("daypart_low_traffic_decrease_allowed", plan.reason)
 
+    def test_recommendation_daily_limit_zero_means_unlimited(self) -> None:
+        now = datetime(2026, 7, 3, 12, tzinfo=timezone.utc)
+        ctx = CampaignContext(
+            campaign_id=37073953,
+            configured_name="search",
+            api_name="search",
+            advert={"timestamps": {"created": "2026-06-30T00:00:00+00:00"}},
+            nm_id=123,
+            status=9,
+            search_bid=800,
+            recommendation_bid=500,
+        )
+        with TemporaryDirectory() as tmp:
+            db = init_bid_db(Path(tmp))
+            for index, hours_ago in enumerate([8, 6, 4], start=1):
+                log_bid_action(
+                    db,
+                    {
+                        "action_date": "2026-07-03",
+                        "checked_at": (now - timedelta(hours=hours_ago)).isoformat(),
+                        "rule_name": "recommendation_bid_1.0",
+                        "campaign_id": 37073953,
+                        "campaign_name": "search",
+                        "nm_id": 123,
+                        "placement": "recommendations",
+                        "norm_query": "",
+                        "action": "set_recommendation_bid",
+                        "previous_bid": 470 + index * 10,
+                        "new_bid": 500 + index * 10,
+                        "delta": 30,
+                        "dry_run": "false",
+                        "success": "true",
+                        "message": "{}",
+                    },
+                )
+            rules = bid_rules({"bid_automation": {"recommendation_daily_change_limit": 0, "recommendation_cooldown_seconds": 7200}})
+            with patch("wb.bids.recommendation_bid_rules.campaign_stats_summary", return_value={}):
+                plan = recommendation_plan_for_context("token", ctx, rules, db, now, "2026-07-03")
+            db.close()
+
+        self.assertEqual(plan.decision, "change")
+        self.assertNotEqual(plan.reason, "daily_change_limit")
+
+    def test_recommendation_two_hour_cooldown_still_blocks_recent_change(self) -> None:
+        now = datetime(2026, 7, 3, 12, tzinfo=timezone.utc)
+        ctx = CampaignContext(
+            campaign_id=37073953,
+            configured_name="search",
+            api_name="search",
+            advert={"timestamps": {"created": "2026-06-30T00:00:00+00:00"}},
+            nm_id=123,
+            status=9,
+            search_bid=800,
+            recommendation_bid=500,
+        )
+        with TemporaryDirectory() as tmp:
+            db = init_bid_db(Path(tmp))
+            log_bid_action(
+                db,
+                {
+                    "action_date": "2026-07-03",
+                    "checked_at": (now - timedelta(minutes=90)).isoformat(),
+                    "rule_name": "recommendation_bid_1.0",
+                    "campaign_id": 37073953,
+                    "campaign_name": "search",
+                    "nm_id": 123,
+                    "placement": "recommendations",
+                    "norm_query": "",
+                    "action": "set_recommendation_bid",
+                    "previous_bid": 470,
+                    "new_bid": 500,
+                    "delta": 30,
+                    "dry_run": "false",
+                    "success": "true",
+                    "message": "{}",
+                },
+            )
+            rules = bid_rules({"bid_automation": {"recommendation_daily_change_limit": 0, "recommendation_cooldown_seconds": 7200}})
+            with patch("wb.bids.recommendation_bid_rules.campaign_stats_summary", return_value={}):
+                plan = recommendation_plan_for_context("token", ctx, rules, db, now, "2026-07-03")
+            db.close()
+
+        self.assertEqual(plan.decision, "hold")
+        self.assertEqual(plan.reason, "cooldown")
+
     def test_a_r76_poor_post_action_effect_downshifts_to_r61(self) -> None:
         now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
         action = {"id": 1, "checked_at": (now - timedelta(hours=30)).isoformat(), "previous_bid": 585, "new_bid": 1510, "message": "{}"}

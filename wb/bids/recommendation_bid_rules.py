@@ -60,26 +60,28 @@ def recommendation_plan_for_context(
             stats,
         )
 
-    if daily_bid_action_count(
-        db,
-        RECOMMENDATION_RULE_NAME,
-        day,
-        ctx.campaign_id,
-        ctx.nm_id,
-        "recommendations",
-        None,
-    ) >= int(rules["recommendation_daily_change_limit"]):
-        return RecommendationPlan(
+    daily_limit = int(rules["recommendation_daily_change_limit"])
+    if daily_limit > 0:
+        if daily_bid_action_count(
+            db,
+            RECOMMENDATION_RULE_NAME,
+            day,
             ctx.campaign_id,
-            ctx.api_name or ctx.configured_name,
             ctx.nm_id,
-            current_bid,
+            "recommendations",
             None,
-            None,
-            "hold",
-            "daily_change_limit",
-            stats,
-        )
+        ) >= daily_limit:
+            return RecommendationPlan(
+                ctx.campaign_id,
+                ctx.api_name or ctx.configured_name,
+                ctx.nm_id,
+                current_bid,
+                None,
+                None,
+                "hold",
+                "daily_change_limit",
+                stats,
+            )
 
     if recent_bid_action(
         db,

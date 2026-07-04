@@ -117,6 +117,12 @@ HTML = r"""<!doctype html>
     .status-button.block { color:var(--bad); border-color:#f2aaa5; background:var(--bad-bg); }
     .status-button.warn { color:var(--warn); border-color:#e9c46a; background:var(--warn-bg); }
     .status-button.muted { color:var(--muted); background:#f2f4f7; }
+    button.status-button { cursor:pointer; }
+    button.status-button:disabled { cursor:not-allowed; opacity:.62; }
+    .sort-head { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
+    .sort-controls { display:inline-flex; gap:2px; }
+    .sort-btn { width:22px; min-width:22px; height:22px; padding:0; border-radius:5px; font-size:12px; line-height:1; background:white; color:var(--accent); border-color:var(--line-strong); }
+    .sort-btn.active { background:var(--accent); border-color:var(--accent); color:white; }
     .clickable-row { cursor:pointer; }
     .clickable-row:hover, .clickable-row.active { background:var(--accent-soft); }
     .mini-button { min-width:54px; height:28px; padding:0 8px; }
@@ -157,7 +163,6 @@ HTML = r"""<!doctype html>
         <button class="active" data-view="overview">首页总览</button>
         <button data-view="budget">预算维护</button>
         <button data-view="bids">出价监控</button>
-        <button data-view="audit">统一审计</button>
         <button data-view="config">配置状态</button>
       </nav>
     </aside>
@@ -237,7 +242,7 @@ HTML = r"""<!doctype html>
             </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>ID</th><th>启用</th><th>计划名称</th><th>状态</th><th>预算</th><th>今日费用</th><th>订单金额</th><th>付费占比</th><th>库存</th><th>允许启动</th><th>判断</th><th>拦截原因</th></tr></thead>
+                <thead><tr><th>ID</th><th>启用</th><th>计划名称</th><th>状态</th><th>预算</th><th>今日费用</th><th>订单金额</th><th>付费占比</th><th>库存</th><th>监测启用</th><th>判断</th><th>拦截原因</th></tr></thead>
                 <tbody id="campaignRows"></tbody>
               </table>
             </div>
@@ -276,14 +281,13 @@ HTML = r"""<!doctype html>
             <div class="band-head"><h3 id="selectedBidTitle">计划详情</h3></div>
             <div class="toolbar">
               <div class="filters">
-                <input id="bidFilter" data-filter-table="bidRows" placeholder="筛选关键词 / 原因">
-                <select id="placementFilter" onchange="renderBids()"><option value="">全部 placement</option><option value="search">搜索关键词</option><option value="recommendations">推荐位</option></select>
+                <input id="bidFilter" data-filter-table="bidRows" placeholder="筛选关键词 / 状态">
               </div>
-              <span class="pill">只读建议，不发起改价</span>
+              <span class="pill">只读最新启用关键词状态，不发起改价</span>
             </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>时间</th><th>计划ID</th><th>计划</th><th>nm_id</th><th>placement</th><th>关键词/推荐位</th><th>当前出价</th><th>R50</th><th>R61</th><th>R76</th><th>建议出价</th><th>建议动作</th><th>等级</th><th>目标档位</th><th>效果状态</th><th>效果分</th><th>效果原因</th><th>原因</th><th>模式</th></tr></thead>
+                <thead><tr id="bidHeaderRow"></tr></thead>
                 <tbody id="bidRows"></tbody>
               </table>
             </div>
@@ -298,21 +302,6 @@ HTML = r"""<!doctype html>
               <table>
                 <thead><tr><th>时间</th><th>规则</th><th>动作</th><th>计划ID</th><th>计划</th><th>nm_id</th><th>关键词或推荐位</th><th>旧出价</th><th>实际提交出价</th><th>目标档位</th><th>差值</th><th>结果</th><th>API/验证信息</th></tr></thead>
                 <tbody id="bidActionRows"></tbody>
-              </table>
-            </div>
-          </div>
-        </section>
-
-        <section id="audit" class="view">
-          <div class="band">
-            <div class="toolbar">
-              <input id="auditFilter" data-filter-table="auditRows" placeholder="筛选 action / 状态 / 计划">
-              <span class="pill">budget_topup · campaign_start · set_keyword_bid · set_recommendation_bid · config_update</span>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>时间</th><th>来源</th><th>action</th><th>计划ID</th><th>nm_id</th><th>placement</th><th>关键词</th><th>状态</th><th>审批</th><th>dry-run</th><th>请求值 / 结果</th></tr></thead>
-                <tbody id="auditRows"></tbody>
               </table>
             </div>
           </div>
@@ -370,7 +359,28 @@ HTML = r"""<!doctype html>
     </div>
   </div>
 <script>
-const state = { bids: [], bidActions: [], audit: [], selectedBidCampaignId: null };
+const state = {
+  bids: [],
+  bidActions: [],
+  audit: [],
+  bidActionIndexes: { submitted: new Map(), disabled: new Map() },
+  selectedBidCampaignId: null,
+  bidSort: { key: 'keyword', dir: 'asc' }
+};
+const bidColumns = [
+  {key:'keyword', label:'关键词'},
+  {key:'current_bid', label:'当前出价'},
+  {key:'grade', label:'等级'},
+  {key:'current_r_band', label:'当前R价位区间'},
+  {key:'historical_bid', label:'历史出价'},
+  {key:'submitted_bid', label:'最近提交出价'},
+  {key:'effect_status', label:'出价后状态'},
+  {key:'effect_score', label:'状态评分'},
+  {key:'effect_reason', label:'状态原因'},
+  {key:'last_check', label:'最新检查'},
+  {key:'last_action', label:'最近操作'},
+  {key:'mode', label:'模式'}
+];
 const fmt = v => (v === null || v === undefined || v === '') ? '-' : v;
 const esc = v => String(fmt(v)).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const cls = ok => ok ? 'ok' : 'bad';
@@ -415,6 +425,29 @@ const bidEffectFor = row => parseJsonValue(statsFor(row).bid_effect);
 const targetBandFor = row => statsFor(row).target_band || '-';
 const messageObject = value => parseJsonValue(value);
 const targetBandFromMessage = value => messageObject(value).target_band || '-';
+const bidValueText = value => (value === null || value === undefined || value === '' || Number.isNaN(Number(value))) ? '-' : String(Number(value));
+function currentRBandRank(row) {
+  const bid = Number(row.current_bid);
+  const r50 = Number(row.r50);
+  const r61 = Number(row.r61);
+  const r76 = Number(row.r76);
+  if (![bid, r50, r61, r76].every(Number.isFinite)) return '';
+  if (bid <= r50) return 0;
+  if (bid <= r61) return 1;
+  if (bid <= r76) return 2;
+  return 3;
+}
+function currentRBandFor(row) {
+  const rank = currentRBandRank(row);
+  if (rank === '') return '-';
+  const r50 = bidValueText(row.r50);
+  const r61 = bidValueText(row.r61);
+  const r76 = bidValueText(row.r76);
+  if (rank === 0) return `≤R50 (≤${r50})`;
+  if (rank === 1) return `R50-R61 (${r50}-${r61})`;
+  if (rank === 2) return `R61-R76 (${r61}-${r76})`;
+  return `>R76 (${r76}+)`;
+}
 const effectStatusText = value => ({
   disabled:'效果评分关闭', no_action_history:'无历史改价', missing_action_time:'缺少改价时间',
   missing_action_snapshot:'缺少改价时快照', observing:'观察中', pending_window:'观察窗口未到',
@@ -587,6 +620,56 @@ function renderEmpty(tbodyId, colspan, text = '暂无记录') {
   document.getElementById(tbodyId).innerHTML = `<tr><td class="muted" colspan="${colspan}">${esc(text)}</td></tr>`;
 }
 
+function renderBidHeader() {
+  const node = document.getElementById('bidHeaderRow');
+  if (!node) return;
+  node.innerHTML = bidColumns.map(col => {
+    const ascActive = state.bidSort.key === col.key && state.bidSort.dir === 'asc';
+    const descActive = state.bidSort.key === col.key && state.bidSort.dir === 'desc';
+    return `<th><span class="sort-head"><span>${esc(col.label)}</span><span class="sort-controls">
+      <button class="sort-btn ${ascActive ? 'active' : ''}" title="${esc(col.label)}升序" onclick="setBidSort('${esc(col.key)}','asc')">↑</button>
+      <button class="sort-btn ${descActive ? 'active' : ''}" title="${esc(col.label)}降序" onclick="setBidSort('${esc(col.key)}','desc')">↓</button>
+    </span></span></th>`;
+  }).join('');
+}
+
+function setBidSort(key, dir) {
+  state.bidSort = { key, dir };
+  renderBidHeader();
+  renderBids();
+}
+
+function bidSortValue(row, key) {
+  let value;
+  if (key === 'keyword') value = row.norm_query;
+  else if (key === 'grade') value = row.grade;
+  else if (key === 'current_r_band') value = currentRBandRank(row);
+  else if (key === 'historical_bid') value = historicalBidFor(row);
+  else if (key === 'submitted_bid') value = submittedBidFor(row);
+  else if (key === 'effect_status') value = keywordEffectFor(row).status;
+  else if (key === 'effect_score') value = keywordEffectFor(row).score;
+  else if (key === 'effect_reason') value = keywordEffectFor(row).reason;
+  else if (key === 'last_check') value = row.checked_at;
+  else if (key === 'last_action') value = actionTimeFor(row);
+  else if (key === 'mode') value = row.dry_run === 'true' ? 'monitor-only' : 'apply';
+  else value = row[key];
+  if (value === null || value === undefined || value === '') return '';
+  const numericKeys = new Set(['current_bid', 'current_r_band', 'historical_bid', 'submitted_bid', 'effect_score']);
+  if (numericKeys.has(key)) return Number(value) || 0;
+  return String(value).toLowerCase();
+}
+
+function sortedBidRows(rows) {
+  const { key, dir } = state.bidSort;
+  const sign = dir === 'asc' ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    const av = bidSortValue(a, key);
+    const bv = bidSortValue(b, key);
+    if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * sign;
+    return String(av).localeCompare(String(bv), 'zh-Hans-CN', {numeric:true}) * sign;
+  });
+}
+
 function filterTable(tableId, query) {
   const q = String(query || '').trim().toLowerCase();
   document.querySelectorAll(`#${tableId} tr`).forEach(row => {
@@ -645,8 +728,9 @@ async function loadCampaigns() {
   if (!rows.length) return renderEmpty('campaignRows', 12);
   document.getElementById('campaignRows').innerHTML = rows.map(r => {
     const enabled = r.enabled !== false;
-    const canStart = Boolean(r.auto_start_zero_budget);
-    const startBadge = `<button type="button" class="status-button ${canStart ? 'allow' : 'block'}" title="只读状态，不会启动广告" onclick="event.preventDefault()">${canStart ? '允许' : '禁止'}</button>`;
+    const startLabel = enabled ? '启用' : '禁用';
+    const startTitle = enabled ? '点击停用这个监测计划' : '点击启用这个监测计划';
+    const startBadge = `<button type="button" class="status-button ${enabled ? 'allow' : 'block'}" title="${esc(startTitle)}" onclick="toggleCampaignEnabled(${Number(r.campaign_id)}, ${enabled})">${esc(startLabel)}</button>`;
     return rowHtml([
       {value:r.campaign_id}, {value:enabled ? '是' : '否', html:true},
       {value:r.configured_name, wrap:true}, {value:statusText(r.status)}, {value:r.budget_total},
@@ -655,6 +739,11 @@ async function loadCampaigns() {
     ]).replace(enabled ? '<td>是</td>' : '<td>否</td>', enabled ? '<td><span class="ok">是</span></td>' : '<td><span class="bad">否</span></td>');
   }).join('');
   filterTable('campaignRows', document.getElementById('budgetFilter').value);
+}
+
+async function toggleCampaignEnabled(campaignId, enabled) {
+  await postApi('/api/campaigns/update', {id: campaignId, enabled: !enabled});
+  await Promise.all([loadCampaigns(), loadConfigSummary(), loadAudit()]);
 }
 
 async function loadActions() {
@@ -678,7 +767,7 @@ async function loadHistory() {
 }
 
 async function loadBids() {
-  const data = await api('/api/bids?limit=400');
+  const data = await api('/api/bids?limit=1000');
   state.bids = data.rows || [];
   const campaignIds = [...new Set(state.bids.map(r => String(r.campaign_id)))];
   if (!state.selectedBidCampaignId || !campaignIds.includes(String(state.selectedBidCampaignId))) {
@@ -688,9 +777,108 @@ async function loadBids() {
   renderBids();
 }
 
+function bidObjectKey(row) {
+  return [row.campaign_id, row.nm_id || '', row.placement || '', row.norm_query || ''].join('|');
+}
+
+function latestRowsByKey(rows, keyFn) {
+  const latest = new Map();
+  for (const row of rows) {
+    const key = keyFn(row);
+    const previous = latest.get(key);
+    if (!previous || String(row.checked_at || '').localeCompare(String(previous.checked_at || '')) >= 0) {
+      latest.set(key, row);
+    }
+  }
+  return [...latest.values()];
+}
+
+function latestBidRows() {
+  return latestRowsByKey(state.bids, bidObjectKey);
+}
+
+function keywordActionKey(row) {
+  return [row.campaign_id, row.nm_id || '', row.norm_query || ''].join('|');
+}
+
+function rememberLatestAction(map, action) {
+  const key = keywordActionKey(action);
+  const previous = map.get(key);
+  if (!previous || String(action.checked_at || '').localeCompare(String(previous.checked_at || '')) >= 0) {
+    map.set(key, action);
+  }
+}
+
+function buildBidActionIndexes() {
+  const submitted = new Map();
+  const disabled = new Map();
+  for (const action of state.bidActions) {
+    if (action.placement !== 'search' || !action.norm_query || action.success !== 'true') continue;
+    if (action.action === 'set_keyword_bid' && action.new_bid !== null && action.new_bid !== undefined) {
+      rememberLatestAction(submitted, action);
+    }
+    if (action.action === 'disable_keyword') {
+      rememberLatestAction(disabled, action);
+    }
+  }
+  state.bidActionIndexes = { submitted, disabled };
+}
+
+function latestSubmittedBidActionFor(row) {
+  return state.bidActionIndexes.submitted.get(keywordActionKey(row)) || null;
+}
+
+function latestDisableActionFor(row) {
+  return state.bidActionIndexes.disabled.get(keywordActionKey(row)) || null;
+}
+
+function keywordEffectFor(row) {
+  const effect = bidEffectFor(row);
+  if (effect && Object.keys(effect).length) return effect;
+  const action = latestSubmittedBidActionFor(row);
+  const message = action ? messageObject(action.message) : {};
+  return message.bid_effect || {};
+}
+
+function historicalBidFor(row) {
+  const action = latestSubmittedBidActionFor(row);
+  const effect = keywordEffectFor(row);
+  if (action) return action.previous_bid;
+  if (effect.last_previous_bid !== undefined) return effect.last_previous_bid;
+  return '-';
+}
+
+function submittedBidFor(row) {
+  const action = latestSubmittedBidActionFor(row);
+  const effect = keywordEffectFor(row);
+  if (action) return action.new_bid;
+  if (effect.last_new_bid !== undefined) return effect.last_new_bid;
+  return '-';
+}
+
+function actionTimeFor(row) {
+  const action = latestSubmittedBidActionFor(row);
+  const effect = keywordEffectFor(row);
+  return (action && action.checked_at) || effect.last_action_at || '-';
+}
+
+function isCurrentEnabledKeyword(row) {
+  if (row.placement !== 'search' || !row.norm_query) return false;
+  const stateValue = String(row.state || '').toLowerCase();
+  if (stateValue && stateValue !== 'active') return false;
+  const disableAction = latestDisableActionFor(row);
+  return !(disableAction && String(disableAction.checked_at || '') >= String(row.checked_at || ''));
+}
+
+function selectedBidRows() {
+  return latestBidRows().filter(row =>
+    String(row.campaign_id) === String(state.selectedBidCampaignId) && isCurrentEnabledKeyword(row)
+  );
+}
+
 function groupBidCampaigns() {
   const groups = new Map();
-  for (const row of state.bids) {
+  for (const row of latestBidRows()) {
     const id = String(row.campaign_id);
     if (!groups.has(id)) {
       groups.set(id, {
@@ -700,7 +888,7 @@ function groupBidCampaigns() {
     }
     const group = groups.get(id);
     if (String(row.checked_at || '') > String(group.latest || '')) group.latest = row.checked_at;
-    if (row.placement === 'search') group.search += 1;
+    if (isCurrentEnabledKeyword(row)) group.search += 1;
     if (row.placement === 'recommendations') group.recommendations += 1;
     if (row.decision === 'change') group.changes += 1;
     if (isDisableCandidate(row)) group.disableCandidates += 1;
@@ -742,34 +930,43 @@ function selectBidCampaign(campaignId) {
   renderBidActions();
 }
 
-function selectedBidRows() {
-  const placement = document.getElementById('placementFilter').value;
-  return state.bids.filter(r => String(r.campaign_id) === String(state.selectedBidCampaignId) && (!placement || r.placement === placement));
-}
-
 function renderBids() {
-  const rows = selectedBidRows();
-  if (!rows.length) return renderEmpty('bidRows', 19);
+  const rows = sortedBidRows(selectedBidRows());
+  if (!rows.length) {
+    const selected = latestBidRows().find(r => String(r.campaign_id) === String(state.selectedBidCampaignId));
+    setText('selectedBidTitle', selected ? `${selected.campaign_id} · ${selected.campaign_name || '当前关键词状态'}` : '当前关键词状态');
+    return renderEmpty('bidRows', bidColumns.length, '暂无当前启用关键词');
+  }
   const first = rows[0];
-  setText('selectedBidTitle', `${first.campaign_id} · ${first.campaign_name || '计划详情'}`);
+  setText('selectedBidTitle', `${first.campaign_id} · ${first.campaign_name || '当前关键词状态'} · 当前关键词状态`);
   document.getElementById('bidRows').innerHTML = rows.map(r => {
-    const effect = bidEffectFor(r);
+    const effect = keywordEffectFor(r);
     return rowHtml([
-      {value:r.checked_at}, {value:r.campaign_id}, {value:r.campaign_name, wrap:true}, {value:r.nm_id},
-      {value:r.placement}, {value:r.norm_query || r.placement, wrap:true}, {value:r.current_bid},
-      {value:r.r50}, {value:r.r61}, {value:r.r76}, {value:r.target_bid}, {value:decisionText(r.decision)},
-      {value:r.grade}, {value:targetBandFor(r)}, {value:effectStatusBadge(effect), html:true},
+      {value:r.norm_query, wrap:true},
+      {value:r.current_bid},
+      {value:r.grade},
+      {value:currentRBandFor(r)},
+      {value:historicalBidFor(r)},
+      {value:submittedBidFor(r)},
+      {value:effectStatusBadge(effect), html:true},
       {value:effect && effect.score !== undefined ? effect.score : '-'},
       {value:effect && effect.reason ? reasonText(effect.reason) : '-', wrap:true},
-      {value:reasonText(r.reason), wrap:true}, {value:r.dry_run === 'true' ? 'monitor-only' : 'apply'}
+      {value:r.checked_at},
+      {value:actionTimeFor(r)},
+      {value:r.dry_run === 'true' ? 'monitor-only' : 'apply'}
     ]);
   }).join('');
   filterTable('bidRows', document.getElementById('bidFilter').value);
 }
 
 async function loadBidActions() {
-  const data = await api('/api/bid-actions?limit=200');
+  const data = await api('/api/bid-actions?limit=1000');
   state.bidActions = data.rows || [];
+  buildBidActionIndexes();
+  if (state.bids.length) {
+    renderBidCampaigns();
+    renderBids();
+  }
   renderBidActions();
 }
 
@@ -787,16 +984,22 @@ function renderBidActions() {
 async function loadAudit() {
   const data = await api('/api/audit?limit=240');
   state.audit = data.rows || [];
+  const auditRowsNode = document.getElementById('auditRows');
+  const configAuditRowsNode = document.getElementById('configAuditRows');
   if (!state.audit.length) {
-    renderEmpty('auditRows', 11);
-    renderEmpty('configAuditRows', 5);
+    if (auditRowsNode) renderEmpty('auditRows', 11);
+    if (configAuditRowsNode) renderEmpty('configAuditRows', 5);
     return;
   }
-  document.getElementById('auditRows').innerHTML = state.audit.map(auditRow).join('');
-  filterTable('auditRows', document.getElementById('auditFilter').value);
+  if (auditRowsNode) {
+    auditRowsNode.innerHTML = state.audit.map(auditRow).join('');
+    const auditFilter = document.getElementById('auditFilter');
+    filterTable('auditRows', auditFilter ? auditFilter.value : '');
+  }
   const configRows = state.audit.filter(r => String(r.action_type || r.action || '').includes('config') || String(r.action_type || '').includes('whitelist'));
+  if (!configAuditRowsNode) return;
   if (!configRows.length) renderEmpty('configAuditRows', 5);
-  else document.getElementById('configAuditRows').innerHTML = configRows.map(r => rowHtml([
+  else configAuditRowsNode.innerHTML = configRows.map(r => rowHtml([
     {value:r.created_at || r.checked_at}, {value:r.action_type || r.action}, {value:r.status || successText(r.success)},
     {value:r.approval_status || '-'}, {value:r.requested_value_json || r.message, wrap:true}
   ])).join('');
@@ -861,7 +1064,7 @@ async function addCampaign() {
 function switchView(id) {
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === id));
   document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('active', b.dataset.view === id));
-  const labels = {overview:'首页总览', budget:'预算维护', bids:'出价监控', audit:'统一审计', config:'配置状态'};
+  const labels = {overview:'首页总览', budget:'预算维护', bids:'出价监控', config:'配置状态'};
   setText('pageTitle', labels[id] || '首页总览');
 }
 
@@ -873,6 +1076,7 @@ async function loadAll() {
 document.querySelectorAll('.nav button').forEach(button => button.addEventListener('click', () => switchView(button.dataset.view)));
 document.querySelectorAll('[data-filter-table]').forEach(input => input.addEventListener('input', () => filterTable(input.dataset.filterTable, input.value)));
 document.getElementById('historyDate').valueAsDate = new Date();
+renderBidHeader();
 loadAll().catch(err => console.error(err));
 setInterval(() => loadAll().catch(err => console.error(err)), 15000);
 </script>
@@ -1302,7 +1506,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             rows = db.execute(
                 """
                 SELECT checked_at, date, rule_name, campaign_id, campaign_name, nm_id, placement,
-                       norm_query, current_bid, target_bid, delta, score, grade, decision, reason,
+                       norm_query, state, current_bid, target_bid, delta, score, grade, decision, reason,
                        r50, r61, r76, search_competitive, search_leader, search_top2, stats_json, dry_run
                 FROM bid_checks
                 ORDER BY id DESC
