@@ -425,13 +425,14 @@ const bidEffectFor = row => parseJsonValue(statsFor(row).bid_effect);
 const targetBandFor = row => statsFor(row).target_band || '-';
 const messageObject = value => parseJsonValue(value);
 const targetBandFromMessage = value => messageObject(value).target_band || '-';
-const bidValueText = value => (value === null || value === undefined || value === '' || Number.isNaN(Number(value))) ? '-' : String(Number(value));
+const hasNumericValue = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+const bidValueText = value => hasNumericValue(value) ? String(Number(value)) : '-';
 function currentRBandRank(row) {
+  if (![row.current_bid, row.r50, row.r61, row.r76].every(hasNumericValue)) return '';
   const bid = Number(row.current_bid);
   const r50 = Number(row.r50);
   const r61 = Number(row.r61);
   const r76 = Number(row.r76);
-  if (![bid, r50, r61, r76].every(Number.isFinite)) return '';
   if (bid <= r50) return 0;
   if (bid <= r61) return 1;
   if (bid <= r76) return 2;
