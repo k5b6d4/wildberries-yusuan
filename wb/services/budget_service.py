@@ -37,6 +37,50 @@ from wb.storage.sqlite_store import (
     recent_topup_exists,
 )
 
+PERFORMANCE_RECHECK_BLOCKERS = {"spend_share_too_high", "no_order_spend_limit"}
+
+
+def stats_metrics(stat: dict[str, Any]) -> tuple[float, float, int, int, float, float | None]:
+    spend = float(stat.get("sum") or 0)
+    order_sum = float(stat.get("sum_price") or stat.get("sumPrice") or 0)
+    orders = int(stat.get("orders") or 0)
+    views = int(stat.get("views") or 0)
+    ctr = float(stat.get("ctr") or 0)
+    spend_share = None if order_sum <= 0 else spend / order_sum * 100
+    return spend, order_sum, orders, views, ctr, spend_share
+
+
+def budget_would_need_action(
+    status: int | None,
+    budget_total: float | None,
+    rules: dict[str, Any],
+    auto_start_zero_budget: bool,
+) -> bool:
+    if not isinstance(budget_total, (int, float)):
+        return False
+    if budget_total < 0:
+        return False
+    if status == STATUS_ACTIVE:
+        return budget_total < float(rules["budget_trigger_lt"])
+    if status == STATUS_PAUSED:
+        return auto_start_zero_budget and budget_total == 0
+    return False
+
+
+def should_recheck_stats(
+    decision: Decision,
+    status: int | None,
+    budget_total: float | None,
+    rules: dict[str, Any],
+    auto_start_zero_budget: bool,
+) -> bool:
+    blockers = set(decision.blockers)
+    if not blockers or not blockers & PERFORMANCE_RECHECK_BLOCKERS:
+        return False
+    if blockers - PERFORMANCE_RECHECK_BLOCKERS:
+        return False
+    return budget_would_need_action(status, budget_total, rules, auto_start_zero_budget)
+
 
 def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sqlite3.Connection) -> None:
     timezone = ZoneInfo(config["timezone"])
@@ -71,12 +115,7 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                 budget_total = None
 
             stat = stats_by_id.get(campaign_id, {})
-            spend = float(stat.get("sum") or 0)
-            order_sum = float(stat.get("sum_price") or stat.get("sumPrice") or 0)
-            orders = int(stat.get("orders") or 0)
-            views = int(stat.get("views") or 0)
-            ctr = float(stat.get("ctr") or 0)
-            spend_share = None if order_sum <= 0 else spend / order_sum * 100
+            spend, order_sum, orders, views, ctr, spend_share = stats_metrics(stat)
 
             duplicate_info = duplicate_policy.get(campaign_id)
             if duplicate_info and not duplicate_info["allowed"]:
@@ -124,6 +163,36 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                     usage,
                     auto_start_zero_budget,
                 )
+                if should_recheck_stats(decision, status, budget_total, rules, auto_start_zero_budget):
+                    try:
+                        fresh_stat = get_stats(token, [campaign_id], today).get(campaign_id, {})
+                        fresh_spend, fresh_order_sum, fresh_orders, fresh_views, fresh_ctr, fresh_spend_share = stats_metrics(fresh_stat)
+                        fresh_decision = decide(
+                            status,
+                            budget_total,
+                            quantity,
+                            skus,
+                            fresh_spend,
+                            fresh_order_sum,
+                            rules,
+                            recent_action,
+                            usage,
+                            auto_start_zero_budget,
+                        )
+                        spend = fresh_spend
+                        order_sum = fresh_order_sum
+                        orders = fresh_orders
+                        views = fresh_views
+                        ctr = fresh_ctr
+                        spend_share = fresh_spend_share
+                        decision = fresh_decision
+                    except Exception as exc:
+                        log_system_event(
+                            db,
+                            datetime.now(timezone).isoformat(timespec="seconds"),
+                            "warning",
+                            f"stats_recheck_failed: campaign_id={campaign_id} error={exc}",
+                        )
 
             check_row = {
                 "checked_at": checked_at,
