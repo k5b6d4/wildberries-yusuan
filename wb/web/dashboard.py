@@ -405,7 +405,8 @@ const successText = v => v === 'true' ? '成功' : (v === 'false' ? '失败' : f
 const statusValueText = v => ({true:'成功', false:'失败', queued:'已排队', requested:'已请求', applied:'已应用', blocked:'已阻止', pending:'待审批', not_required:'无需审批'})[String(v)] || fmt(v);
 const decisionText = v => ({
   active_budget_low:'允许充值', active_budget_enough:'余额充足', paused_zero_budget:'允许充值并启动',
-  paused_budget_positive:'暂停但有预算', paused_auto_start_not_allowed:'未允许启动',
+  paused_budget_positive:'暂停但有预算', paused_positive_after_zero_topup:'充值后待启动',
+  paused_auto_start_not_allowed:'未允许启动',
   duplicate_sku_lower_spend:'同型号跳过', blocked:'已拦截', unsupported_status:'状态不支持',
   error:'检查出错', change:'建议变更', hold:'保持', increase:'建议上调', decrease:'建议下调',
   disable:'建议禁用'
@@ -483,7 +484,7 @@ const reasonText = value => {
     account_daily_topup_limit:'账户每日上限', campaign_daily_topup_limit:'单计划每日金额上限',
     campaign_daily_topup_count_limit:'单计划每日次数上限', campaign_20m_topup_count_limit:'20分钟内已充值',
     campaign_1h_topup_count_limit:'1小时内次数上限', budget_not_low:'余额未低于触发线',
-    paused_budget_positive:'暂停但仍有预算',
+    paused_budget_positive:'暂停但仍有预算', pending_zero_topup_start:'程序充值后等待启动',
     auto_start_zero_budget_not_allowed:'未允许预算0自动启动', low_volume:'数据量不足',
     already_near_target:'接近目标价', daily_change_limit:'每日次数上限', cooldown:'冷却中',
     min_bid_floor:'最低出价保护', monitor_only:'只监控', direct_recommendation:'使用关键词推荐价',

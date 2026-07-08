@@ -1,6 +1,7 @@
 """SQLite storage helpers for budget monitoring."""
 
 from datetime import datetime, timedelta
+import json
 from pathlib import Path
 import sqlite3
 
@@ -189,6 +190,56 @@ def campaign_topup_attempt_count(db: sqlite3.Connection, campaign_id: int, windo
     return float(row[0] or 0)
 
 
+def pending_zero_topup_start_exists(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    window_seconds: int,
+    now: datetime,
+) -> bool:
+    cutoff = (now - timedelta(seconds=window_seconds)).isoformat(timespec="seconds")
+    row = db.execute(
+        """
+        SELECT id, message
+        FROM actions
+        WHERE campaign_id = ?
+          AND action = 'topup'
+          AND success = 'true'
+          AND dry_run = 'false'
+          AND checked_at >= ?
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (campaign_id, cutoff),
+    ).fetchone()
+    if row is None:
+        return False
+
+    try:
+        payload = json.loads(row[1] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return False
+    before_total = payload.get("before_budget_total")
+    after_total = payload.get("after_budget_total")
+    if not isinstance(before_total, (int, float)) or float(before_total) != 0:
+        return False
+    if not isinstance(after_total, (int, float)) or float(after_total) <= 0:
+        return False
+
+    later_start = db.execute(
+        """
+        SELECT 1
+        FROM actions
+        WHERE campaign_id = ?
+          AND id > ?
+          AND action IN ('start_request', 'start_verify')
+          AND success = 'true'
+        LIMIT 1
+        """,
+        (campaign_id, int(row[0])),
+    ).fetchone()
+    return later_start is None
+
+
 def daily_topup_usage(db: sqlite3.Connection, day: str, campaign_id: int) -> dict[str, float]:
     account = db.execute(
         """
@@ -235,6 +286,7 @@ __all__ = [
     "log_system_event",
     "recent_topup_exists",
     "campaign_topup_attempt_count",
+    "pending_zero_topup_start_exists",
     "daily_topup_usage",
     "legacy_init_budget_db",
     "legacy_log_check",

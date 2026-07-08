@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from wb.budget.budget_models import Decision, STATUS_ACTIVE, STATUS_PAUSED
 from wb.services.budget_service import run_budget_check_once, should_recheck_stats
-from wb.storage.sqlite_store import init_db
+from wb.storage.sqlite_store import init_db, log_action
 
 
 def config_for_test() -> dict:
@@ -147,6 +147,55 @@ class BudgetServiceStatsRecheckTests(unittest.TestCase):
                 False,
             )
         )
+
+    def test_paused_positive_after_zero_topup_starts_without_recharge(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = init_db(root)
+            config = config_for_test()
+            config["dry_run"] = True
+            actions_log = root / "logs" / "actions.csv"
+            log_action(
+                db,
+                actions_log,
+                {
+                    "action_date": "2026-07-08",
+                    "checked_at": "2026-07-08T01:00:00+03:00",
+                    "campaign_id": 1,
+                    "campaign_name": "campaign",
+                    "action": "topup",
+                    "amount": 1000,
+                    "dry_run": "false",
+                    "success": "true",
+                    "message": '{"before_budget_total": 0, "after_budget_total": 1000}',
+                },
+            )
+
+            with (
+                patch("wb.services.budget_service.datetime") as mock_datetime,
+                patch("wb.services.budget_service.get_adverts", return_value={1: advert_for_test(STATUS_PAUSED)}),
+                patch("wb.services.budget_service.get_stock_by_nm", return_value={101: {"quantity": 50, "quantityFull": 50, "skus": {"SKU-1"}}}),
+                patch("wb.services.budget_service.get_budget", return_value={"total": 1000}),
+                patch("wb.services.budget_service.get_stats", return_value={1: {"sum": 10, "sum_price": 1000, "orders": 1, "views": 100, "ctr": 1}}),
+            ):
+                mock_datetime.now.return_value = __import__("datetime").datetime.fromisoformat("2026-07-08T01:30:00+03:00")
+                mock_datetime.fromisoformat = __import__("datetime").datetime.fromisoformat
+                run_budget_check_once(config, "token", root, db)
+
+            check = db.execute(
+                "SELECT decision, blockers FROM checks WHERE campaign_id = 1 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            actions = db.execute(
+                "SELECT action, success, message FROM actions WHERE campaign_id = 1 ORDER BY id DESC LIMIT 3"
+            ).fetchall()
+            db.close()
+
+        self.assertEqual(check[0], "paused_positive_after_zero_topup")
+        self.assertEqual(check[1], "pending_zero_topup_start")
+        self.assertEqual(actions[0][0], "start_request")
+        self.assertEqual(actions[0][1], "true")
+        self.assertEqual(actions[0][2], "dry_run:pending_zero_topup_start")
+        self.assertEqual(actions[1][0], "topup")
 
 
 if __name__ == "__main__":

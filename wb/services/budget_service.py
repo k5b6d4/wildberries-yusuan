@@ -34,6 +34,7 @@ from wb.storage.sqlite_store import (
     log_action,
     log_check,
     log_system_event,
+    pending_zero_topup_start_exists,
     recent_topup_exists,
 )
 
@@ -80,6 +81,141 @@ def should_recheck_stats(
     if blockers - PERFORMANCE_RECHECK_BLOCKERS:
         return False
     return budget_would_need_action(status, budget_total, rules, auto_start_zero_budget)
+
+
+def stock_and_performance_ok(
+    quantity: int,
+    skus: list[str],
+    spend: float,
+    order_sum: float,
+    rules: dict[str, Any],
+) -> bool:
+    skip_stock = any(sku.startswith(tuple(rules["stock_skip_prefixes"])) for sku in skus)
+    stock_ok = skip_stock or quantity >= int(rules["stock_min"])
+    if not stock_ok:
+        return False
+    if order_sum > 0:
+        return spend / order_sum * 100 < float(rules["spend_share_lt_pct"])
+    return spend + int(rules["topup_amount"]) < float(rules["no_order_spend_plus_topup_lt"])
+
+
+def should_start_pending_zero_topup(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    status: int | None,
+    budget_total: float | None,
+    quantity: int,
+    skus: list[str],
+    spend: float,
+    order_sum: float,
+    rules: dict[str, Any],
+    auto_start_zero_budget: bool,
+    now: datetime,
+) -> bool:
+    if not auto_start_zero_budget or status != STATUS_PAUSED:
+        return False
+    if not isinstance(budget_total, (int, float)) or budget_total <= 0:
+        return False
+    if not stock_and_performance_ok(quantity, skus, spend, order_sum, rules):
+        return False
+    window_seconds = int(
+        rules.get(
+            "pending_zero_topup_start_window_seconds",
+            rules.get("campaign_1h_topup_window_seconds", 3600),
+        )
+    )
+    return pending_zero_topup_start_exists(db, campaign_id, window_seconds, now)
+
+
+def request_start_and_verify(
+    token: str,
+    campaign_id: int,
+    configured_name: str,
+    today: str,
+    rules: dict[str, Any],
+    dry_run: bool,
+    root: Path,
+    db: sqlite3.Connection,
+    actions_log: Path,
+    timezone: ZoneInfo,
+    reason: str = "started",
+) -> None:
+    if dry_run:
+        log_action(db, actions_log, {
+            "action_date": today,
+            "checked_at": datetime.now(timezone).isoformat(timespec="seconds"),
+            "campaign_id": campaign_id,
+            "campaign_name": configured_name,
+            "action": "start_request",
+            "amount": 0,
+            "dry_run": str(dry_run).lower(),
+            "success": "true",
+            "message": f"dry_run:{reason}",
+        })
+        print(f"{campaign_id}: dry-run start ({reason})")
+        write_heartbeat(root, datetime.now(timezone))
+        return
+
+    try:
+        start_campaign(token, campaign_id)
+        log_action(db, actions_log, {
+            "action_date": today,
+            "checked_at": datetime.now(timezone).isoformat(timespec="seconds"),
+            "campaign_id": campaign_id,
+            "campaign_name": configured_name,
+            "action": "start_request",
+            "amount": 0,
+            "dry_run": str(dry_run).lower(),
+            "success": "true",
+            "message": "started",
+        })
+        print(f"{campaign_id}: start requested")
+        start_requested_at = time.monotonic()
+        for delay in rules.get("start_verify_delays_seconds", []):
+            elapsed = time.monotonic() - start_requested_at
+            sleep_seconds = max(0, int(delay) - elapsed)
+            time.sleep(sleep_seconds)
+            verify_success, verify_status, verify_total, verify_checks = verify_campaign_active(
+                token,
+                campaign_id,
+                int(rules.get("start_verify_confirm_attempts", 3)),
+                int(rules.get("start_verify_confirm_interval_seconds", 10)),
+                root,
+                timezone,
+            )
+            log_action(db, actions_log, {
+                "action_date": today,
+                "checked_at": datetime.now(timezone).isoformat(timespec="seconds"),
+                "campaign_id": campaign_id,
+                "campaign_name": configured_name,
+                "action": "start_verify",
+                "amount": 0,
+                "dry_run": str(dry_run).lower(),
+                "success": str(verify_success).lower(),
+                "message": json.dumps(
+                    {
+                        "delay_seconds": delay,
+                        "status": verify_status,
+                        "budget_total": verify_total,
+                        "confirm_attempts": verify_checks,
+                    },
+                    ensure_ascii=False,
+                ),
+            })
+            write_heartbeat(root, datetime.now(timezone))
+    except Exception as exc:
+        log_action(db, actions_log, {
+            "action_date": today,
+            "checked_at": datetime.now(timezone).isoformat(timespec="seconds"),
+            "campaign_id": campaign_id,
+            "campaign_name": configured_name,
+            "action": "start_request",
+            "amount": 0,
+            "dry_run": str(dry_run).lower(),
+            "success": "false",
+            "message": str(exc),
+        })
+        print(f"{campaign_id}: start failed: {exc}")
 
 
 def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sqlite3.Connection) -> None:
@@ -194,6 +330,26 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                             f"stats_recheck_failed: campaign_id={campaign_id} error={exc}",
                         )
 
+                if should_start_pending_zero_topup(
+                    db,
+                    campaign_id,
+                    status,
+                    budget_total,
+                    quantity,
+                    skus,
+                    spend,
+                    order_sum,
+                    rules,
+                    auto_start_zero_budget,
+                    now,
+                ):
+                    decision = Decision(
+                        False,
+                        True,
+                        "paused_positive_after_zero_topup",
+                        ["pending_zero_topup_start"],
+                    )
+
             check_row = {
                 "checked_at": checked_at,
                 "date": today,
@@ -224,6 +380,24 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                     "warning",
                     f"budget_negative: campaign_id={campaign_id} budget_total={budget_total}",
                 )
+
+            if decision.should_start and not decision.should_topup:
+                print(f"{campaign_id}: start pending zero topup")
+                request_start_and_verify(
+                    token,
+                    campaign_id,
+                    configured_name,
+                    today,
+                    rules,
+                    dry_run,
+                    root,
+                    db,
+                    actions_log,
+                    timezone,
+                    "pending_zero_topup_start",
+                )
+                write_heartbeat(root, datetime.now(timezone))
+                continue
 
             if not decision.should_topup:
                 print(f"{campaign_id}: skip ({decision.reason})")
@@ -305,66 +479,18 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
 
             if decision.should_start:
                 time.sleep(3)
-                try:
-                    start_campaign(token, campaign_id)
-                    log_action(db, actions_log, {
-                        "action_date": today,
-                        "checked_at": datetime.now(timezone).isoformat(timespec="seconds"),
-                        "campaign_id": campaign_id,
-                        "campaign_name": configured_name,
-                        "action": "start_request",
-                        "amount": 0,
-                        "dry_run": str(dry_run).lower(),
-                        "success": "true",
-                        "message": "started",
-                    })
-                    print(f"{campaign_id}: start requested")
-                    start_requested_at = time.monotonic()
-                    for delay in rules.get("start_verify_delays_seconds", []):
-                        elapsed = time.monotonic() - start_requested_at
-                        sleep_seconds = max(0, int(delay) - elapsed)
-                        time.sleep(sleep_seconds)
-                        verify_success, verify_status, verify_total, verify_checks = verify_campaign_active(
-                            token,
-                            campaign_id,
-                            int(rules.get("start_verify_confirm_attempts", 3)),
-                            int(rules.get("start_verify_confirm_interval_seconds", 10)),
-                            root,
-                            timezone,
-                        )
-                        log_action(db, actions_log, {
-                            "action_date": today,
-                            "checked_at": datetime.now(timezone).isoformat(timespec="seconds"),
-                            "campaign_id": campaign_id,
-                            "campaign_name": configured_name,
-                            "action": "start_verify",
-                            "amount": 0,
-                            "dry_run": str(dry_run).lower(),
-                            "success": str(verify_success).lower(),
-                            "message": json.dumps(
-                                {
-                                    "delay_seconds": delay,
-                                    "status": verify_status,
-                                    "budget_total": verify_total,
-                                    "confirm_attempts": verify_checks,
-                                },
-                                ensure_ascii=False,
-                            ),
-                        })
-                        write_heartbeat(root, datetime.now(timezone))
-                except Exception as exc:
-                    log_action(db, actions_log, {
-                        "action_date": today,
-                        "checked_at": datetime.now(timezone).isoformat(timespec="seconds"),
-                        "campaign_id": campaign_id,
-                        "campaign_name": configured_name,
-                        "action": "start_request",
-                        "amount": 0,
-                        "dry_run": str(dry_run).lower(),
-                        "success": "false",
-                        "message": str(exc),
-                    })
-                    print(f"{campaign_id}: start failed: {exc}")
+                request_start_and_verify(
+                    token,
+                    campaign_id,
+                    configured_name,
+                    today,
+                    rules,
+                    dry_run,
+                    root,
+                    db,
+                    actions_log,
+                    timezone,
+                )
 
         except Exception as exc:
             log_check(db, checks_log, daily_history_log, {
@@ -397,4 +523,9 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
 
 check_once = run_budget_check_once
 
-__all__ = ["run_budget_check_once", "check_once"]
+__all__ = [
+    "run_budget_check_once",
+    "check_once",
+    "should_recheck_stats",
+    "should_start_pending_zero_topup",
+]
