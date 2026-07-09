@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from http import HTTPStatus
@@ -9,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from wb.actions.audit_log import ActionRequest, AuditEvent, record_action_request, record_audit_event
+from wb.api.auth import ApiAuthError, require_local_api_key
 from wb.core.config_schema import ConfigValidationError, validate_config
 from wb.core.security import load_dotenv
 from wb.services.campaign_service import campaign_name, validate_campaign_exists
@@ -23,6 +25,9 @@ HEARTBEAT_PATH = ROOT / "logs" / "monitor.heartbeat"
 BID_HEARTBEAT_PATH = ROOT / "logs" / "bid_monitor.heartbeat"
 SUPERVISOR_LOG = ROOT / "logs" / "monitor_supervisor.log"
 BID_SUPERVISOR_LOG = ROOT / "logs" / "bid_monitor_supervisor.log"
+CONFIG_WRITE_LOCK = threading.RLock()
+MAX_JSON_BODY_BYTES = 64 * 1024
+LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost"}
 
 
 HTML = r"""<!doctype html>
@@ -272,7 +277,7 @@ HTML = r"""<!doctype html>
             </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>计划ID</th><th>计划</th><th>最新检查</th><th>搜索建议</th><th>推荐位建议</th><th>建议变更</th><th>禁用候选</th><th>效果提醒</th><th>monitor-only</th><th>操作</th></tr></thead>
+                <thead><tr id="bidCampaignHeaderRow"></tr></thead>
                 <tbody id="bidCampaignRows"></tbody>
               </table>
             </div>
@@ -360,6 +365,8 @@ HTML = r"""<!doctype html>
   </div>
 <script>
 const state = {
+  today: null,
+  campaigns: [],
   bids: [],
   bidActions: [],
   audit: [],
@@ -376,7 +383,6 @@ const bidColumns = [
   {key:'submitted_bid', label:'最近提交出价'},
   {key:'effect_status', label:'出价后状态'},
   {key:'effect_score', label:'状态评分'},
-  {key:'effect_reason', label:'状态原因'},
   {key:'last_check', label:'最新检查'},
   {key:'last_action', label:'最近操作'},
   {key:'mode', label:'模式'}
@@ -592,9 +598,12 @@ async function api(path) {
 }
 
 async function postApi(path, payload) {
+  const dashboardKey = window.localStorage.getItem('WB_DASHBOARD_API_KEY') || '';
+  const headers = {'Content-Type': 'application/json'};
+  if (dashboardKey) headers['X-WB-Dashboard-Key'] = dashboardKey;
   const res = await fetch(path, {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    headers,
     body: JSON.stringify(payload)
   });
   const data = await res.json();
@@ -620,6 +629,16 @@ function rowHtml(cells) {
 
 function renderEmpty(tbodyId, colspan, text = '暂无记录') {
   document.getElementById(tbodyId).innerHTML = `<tr><td class="muted" colspan="${colspan}">${esc(text)}</td></tr>`;
+}
+
+function bidCampaignColumns() {
+  return ['计划ID', '计划', '当前计划启用状态', '最新检查', '搜索改价次数（当日）', '推荐位改价次数（当日）', '禁用次数（7天）', '监测启用'];
+}
+
+function renderBidCampaignHeader() {
+  const node = document.getElementById('bidCampaignHeaderRow');
+  if (!node) return;
+  node.innerHTML = bidCampaignColumns().map(label => `<th>${esc(label)}</th>`).join('');
 }
 
 function renderBidHeader() {
@@ -650,7 +669,6 @@ function bidSortValue(row, key) {
   else if (key === 'submitted_bid') value = submittedBidFor(row);
   else if (key === 'effect_status') value = keywordEffectFor(row).status;
   else if (key === 'effect_score') value = keywordEffectFor(row).score;
-  else if (key === 'effect_reason') value = keywordEffectFor(row).reason;
   else if (key === 'last_check') value = row.checked_at;
   else if (key === 'last_action') value = actionTimeFor(row);
   else if (key === 'mode') value = row.dry_run === 'true' ? 'monitor-only' : 'apply';
@@ -681,6 +699,7 @@ function filterTable(tableId, query) {
 
 async function loadStatus() {
   const data = await api('/api/status');
+  state.today = data.today || state.today;
   setText('todayTopup', rub(data.today_topup_amount));
   setText('todayTopupSub', `${data.today_topup_count || 0} 次`);
   setText('todayTopupCount', data.today_topup_count || 0);
@@ -708,6 +727,29 @@ async function loadStatus() {
   setText('tokenState', data.token_source || '-');
   renderFailures(data.recent_failures);
   renderRisks(data.high_risk_actions);
+  if (state.bids.length) renderBidCampaigns();
+}
+
+function todayKey() {
+  return state.today || new Date().toLocaleDateString('en-CA');
+}
+
+function actionDateKey(action) {
+  return action.action_date || String(action.checked_at || '').slice(0, 10);
+}
+
+function isTodayAction(action) {
+  return actionDateKey(action) === todayKey();
+}
+
+function isRecentAction(action, days) {
+  const actionDate = actionDateKey(action);
+  if (!actionDate) return false;
+  const todayTime = Date.parse(`${todayKey()}T00:00:00`);
+  const actionTime = Date.parse(`${actionDate}T00:00:00`);
+  if (!Number.isFinite(todayTime) || !Number.isFinite(actionTime)) return false;
+  const diffDays = Math.floor((todayTime - actionTime) / 86400000);
+  return diffDays >= 0 && diffDays < days;
 }
 
 function renderFailures(rows) {
@@ -727,6 +769,7 @@ function renderRisks(rows) {
 async function loadCampaigns() {
   const data = await api('/api/campaigns');
   const rows = data.rows || [];
+  state.campaigns = rows;
   if (!rows.length) return renderEmpty('campaignRows', 12);
   document.getElementById('campaignRows').innerHTML = rows.map(r => {
     const enabled = r.enabled !== false;
@@ -741,11 +784,12 @@ async function loadCampaigns() {
     ]).replace(enabled ? '<td>是</td>' : '<td>否</td>', enabled ? '<td><span class="ok">是</span></td>' : '<td><span class="bad">否</span></td>');
   }).join('');
   filterTable('campaignRows', document.getElementById('budgetFilter').value);
+  if (state.bids.length) renderBidCampaigns();
 }
 
 async function toggleCampaignEnabled(campaignId, enabled) {
   await postApi('/api/campaigns/update', {id: campaignId, enabled: !enabled});
-  await Promise.all([loadCampaigns(), loadConfigSummary(), loadAudit()]);
+  await Promise.all([loadStatus(), loadCampaigns(), loadConfigSummary(), loadAudit()]);
 }
 
 async function loadActions() {
@@ -885,7 +929,8 @@ function groupBidCampaigns() {
     if (!groups.has(id)) {
       groups.set(id, {
         campaign_id: row.campaign_id, campaign_name: row.campaign_name, latest: row.checked_at,
-        search: 0, recommendations: 0, changes: 0, disableCandidates: 0, effectAlerts: 0, monitorOnly: true
+        search: 0, recommendations: 0, changes: 0, disableCandidates: 0, effectAlerts: 0, monitorOnly: true,
+        searchBidActionsToday: 0, recommendationBidActionsToday: 0, disableActions7d: 0
       });
     }
     const group = groups.get(id);
@@ -897,13 +942,40 @@ function groupBidCampaigns() {
     if (hasEffectAlert(row)) group.effectAlerts += 1;
     if (row.dry_run !== 'true') group.monitorOnly = false;
   }
+  for (const action of state.bidActions) {
+    if (action.success !== 'true' || action.dry_run !== 'false') continue;
+    const group = groups.get(String(action.campaign_id));
+    if (!group) continue;
+    if (action.action === 'set_keyword_bid' && isTodayAction(action)) group.searchBidActionsToday += 1;
+    if (action.action === 'set_recommendation_bid' && isTodayAction(action)) group.recommendationBidActionsToday += 1;
+    if (action.action === 'disable_keyword' && isRecentAction(action, 7)) group.disableActions7d += 1;
+  }
   return [...groups.values()].sort((a, b) => String(b.latest || '').localeCompare(String(a.latest || '')));
 }
 
+function campaignConfigFor(campaignId) {
+  return state.campaigns.find(item => String(item.campaign_id) === String(campaignId));
+}
+
+function campaignEnabledButton(campaignId) {
+  const campaign = campaignConfigFor(campaignId);
+  const enabled = campaign ? campaign.enabled !== false : true;
+  const label = enabled ? '启用' : '禁用';
+  const title = enabled ? '点击停用这个监测计划' : '点击启用这个监测计划';
+  return `<button type="button" class="status-button ${enabled ? 'allow' : 'block'}" title="${esc(title)}" onclick="event.stopPropagation(); toggleCampaignEnabled(${Number(campaignId)}, ${enabled})">${esc(label)}</button>`;
+}
+
+function campaignEnabledStatus(campaignId) {
+  const campaign = campaignConfigFor(campaignId);
+  const enabled = campaign ? campaign.enabled !== false : true;
+  return `<span class="status-button ${enabled ? 'allow' : 'block'}">${enabled ? '启用' : '禁用'}</span>`;
+}
+
 function renderBidCampaigns() {
+  renderBidCampaignHeader();
   const groups = groupBidCampaigns();
   if (!groups.length) {
-    renderEmpty('bidCampaignRows', 10);
+    renderEmpty('bidCampaignRows', bidCampaignColumns().length);
     setText('selectedBidTitle', '计划详情');
     return;
   }
@@ -912,14 +984,12 @@ function renderBidCampaigns() {
     return `<tr class="clickable-row ${active ? 'active' : ''}" onclick="selectBidCampaign('${esc(group.campaign_id)}')">
       <td>${esc(group.campaign_id)}</td>
       <td class="wrap">${esc(group.campaign_name)}</td>
+      <td>${campaignEnabledStatus(group.campaign_id)}</td>
       <td>${esc(group.latest)}</td>
-      <td>${esc(group.search)}</td>
-      <td>${esc(group.recommendations)}</td>
-      <td>${esc(group.changes)}</td>
-      <td>${group.disableCandidates ? `<span class="status-button warn">${esc(group.disableCandidates)}</span>` : '<span class="status-button muted">0</span>'}</td>
-      <td>${group.effectAlerts ? `<span class="status-button warn">${esc(group.effectAlerts)}</span>` : '<span class="status-button muted">0</span>'}</td>
-      <td>${group.monitorOnly ? '<span class="status-button allow">是</span>' : '<span class="status-button block">否</span>'}</td>
-      <td><button class="secondary mini-button" onclick="event.stopPropagation(); selectBidCampaign('${esc(group.campaign_id)}')">进入</button></td>
+      <td>${esc(group.searchBidActionsToday)}</td>
+      <td>${esc(group.recommendationBidActionsToday)}</td>
+      <td>${group.disableActions7d ? `<span class="status-button warn">${esc(group.disableActions7d)}</span>` : '<span class="status-button muted">0</span>'}</td>
+      <td>${campaignEnabledButton(group.campaign_id)}</td>
     </tr>`;
   }).join('');
   filterTable('bidCampaignRows', document.getElementById('bidCampaignFilter').value);
@@ -952,7 +1022,6 @@ function renderBids() {
       {value:submittedBidFor(r)},
       {value:effectStatusBadge(effect), html:true},
       {value:effect && effect.score !== undefined ? effect.score : '-'},
-      {value:effect && effect.reason ? reasonText(effect.reason) : '-', wrap:true},
       {value:r.checked_at},
       {value:actionTimeFor(r)},
       {value:r.dry_run === 'true' ? 'monitor-only' : 'apply'}
@@ -1078,6 +1147,7 @@ async function loadAll() {
 document.querySelectorAll('.nav button').forEach(button => button.addEventListener('click', () => switchView(button.dataset.view)));
 document.querySelectorAll('[data-filter-table]').forEach(input => input.addEventListener('input', () => filterTable(input.dataset.filterTable, input.value)));
 document.getElementById('historyDate').valueAsDate = new Date();
+renderBidCampaignHeader();
 renderBidHeader();
 loadAll().catch(err => console.error(err));
 setInterval(() => loadAll().catch(err => console.error(err)), 15000);
@@ -1101,24 +1171,67 @@ def latest_checks_by_campaign() -> dict[int, dict]:
 
 
 def read_json_body(handler: BaseHTTPRequestHandler) -> dict:
-    length = int(handler.headers.get("Content-Length", "0") or "0")
+    try:
+        length = int(handler.headers.get("Content-Length", "0") or "0")
+    except ValueError as exc:
+        raise ValueError("invalid Content-Length") from exc
+    if length < 0 or length > MAX_JSON_BODY_BYTES:
+        raise ValueError("request body too large")
     raw = handler.rfile.read(length).decode("utf-8") if length else "{}"
-    return json.loads(raw or "{}")
+    body = json.loads(raw or "{}")
+    if not isinstance(body, dict):
+        raise ValueError("JSON body must be an object")
+    return body
+
+
+def parse_limit(query: str, default: int, maximum: int) -> int:
+    params = parse_qs(query)
+    raw = params.get("limit", [str(default)])[0]
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("limit must be an integer") from exc
+    if value <= 0:
+        raise ValueError("limit must be positive")
+    return min(value, maximum)
+
+
+def header_matches_host(handler: BaseHTTPRequestHandler, value: str | None) -> bool:
+    if not value:
+        return True
+    parsed = urlparse(value)
+    return bool(parsed.scheme and parsed.netloc) and parsed.netloc == handler.headers.get("Host", "")
+
+
+def require_dashboard_write_access(handler: BaseHTTPRequestHandler, query: str) -> None:
+    client_host = handler.client_address[0] if handler.client_address else ""
+    if client_host not in LOCAL_CLIENTS:
+        raise PermissionError("dashboard write access is local only")
+    if not header_matches_host(handler, handler.headers.get("Origin")):
+        raise PermissionError("cross-origin dashboard write blocked")
+    if not header_matches_host(handler, handler.headers.get("Referer")):
+        raise PermissionError("cross-origin dashboard write blocked")
+    expected_key = os.environ.get("WB_DASHBOARD_API_KEY")
+    provided_key = handler.headers.get("X-WB-Dashboard-Key") or parse_qs(query).get("api_key", [None])[0]
+    try:
+        require_local_api_key(expected_key, provided_key)
+    except ApiAuthError as exc:
+        raise PermissionError(str(exc)) from exc
 
 
 def save_config(config: dict) -> None:
     write_config_atomic(config, CONFIG_PATH, ROOT / "logs" / "config_backups")
 
 
-def record_config_change(
+def record_config_request(
     action_type: str,
     campaign_id: int | None,
     previous_value: dict | None,
     requested_value: dict | None,
     reason: str,
-) -> None:
+) -> int:
     with db_connect() as db:
-        request_id = record_action_request(
+        return record_action_request(
             db,
             ActionRequest(
                 action_type=action_type,
@@ -1135,19 +1248,44 @@ def record_config_change(
                 requires_approval=False,
                 approval_status="not_required",
             ),
-            status="applied",
+            status="requested",
         )
+
+
+def record_config_event(request_id: int, action_type: str, campaign_id: int | None, status: str, message: str) -> None:
+    with db_connect() as db:
         record_audit_event(
             db,
             AuditEvent(
                 action_request_id=request_id,
                 event_type="config_saved",
-                status="applied",
-                message=reason,
+                status=status,
+                message=message,
                 payload_json={"campaign_id": campaign_id, "action_type": action_type},
                 actor="web",
             ),
         )
+
+
+def save_config_change(
+    config: dict,
+    action_type: str,
+    campaign_id: int | None,
+    previous_value: dict | None,
+    requested_value: dict | None,
+    reason: str,
+) -> None:
+    validate_config(config)
+    request_id = record_config_request(action_type, campaign_id, previous_value, requested_value, reason)
+    try:
+        save_config(config)
+    except Exception as exc:
+        try:
+            record_config_event(request_id, action_type, campaign_id, "failed", f"config_save_failed: {exc}")
+        except Exception:
+            pass
+        raise
+    record_config_event(request_id, action_type, campaign_id, "applied", reason)
 
 
 def validate_campaign_with_api(campaign_id: int) -> dict:
@@ -1354,12 +1492,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.handle_config_summary()
             else:
                 self.send_json({"ok": False, "error": "not found"}, HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            self.log_message("GET %s failed: %s", parsed.path, exc)
+            self.send_json({"ok": False, "error": "internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         try:
+            require_dashboard_write_access(self, parsed.query)
             if parsed.path == "/api/campaigns/add":
                 self.handle_add_campaign()
             elif parsed.path == "/api/campaigns/update":
@@ -1368,10 +1510,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.handle_delete_campaign()
             else:
                 self.send_json({"ok": False, "error": "not found"}, HTTPStatus.NOT_FOUND)
+        except PermissionError as exc:
+            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
         except ValueError as exc:
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            self.log_message("POST %s failed: %s", parsed.path, exc)
+            self.send_json({"ok": False, "error": "internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def handle_status(self) -> None:
         config = read_config(CONFIG_PATH)
@@ -1416,6 +1561,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         bid_heartbeat = heartbeat_info(BID_HEARTBEAT_PATH, bid_threshold)
         self.send_json({
             "ok": True,
+            "today": today,
             "heartbeat": budget_heartbeat["value"],
             "heartbeat_age_seconds": budget_heartbeat["age_seconds"],
             "heartbeat_ok": budget_heartbeat["ok"],
@@ -1453,8 +1599,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_json({"ok": True, "rows": rows})
 
     def handle_actions(self, query: str) -> None:
-        params = parse_qs(query)
-        limit = min(int(params.get("limit", ["100"])[0]), 500)
+        limit = parse_limit(query, 100, 500)
         if not DB_PATH.exists():
             self.send_json({"ok": True, "rows": []})
             return
@@ -1496,8 +1641,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_json({"ok": True, "rows": rows_to_dicts(rows)})
 
     def handle_bids(self, query: str) -> None:
-        params = parse_qs(query)
-        limit = min(int(params.get("limit", ["300"])[0]), 1000)
+        limit = parse_limit(query, 300, 1000)
         if not DB_PATH.exists():
             self.send_json({"ok": True, "rows": []})
             return
@@ -1519,8 +1663,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_json({"ok": True, "rows": rows_to_dicts(rows)})
 
     def handle_bid_actions(self, query: str) -> None:
-        params = parse_qs(query)
-        limit = min(int(params.get("limit", ["200"])[0]), 1000)
+        limit = parse_limit(query, 200, 1000)
         if not DB_PATH.exists():
             self.send_json({"ok": True, "rows": []})
             return
@@ -1542,8 +1685,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_json({"ok": True, "rows": rows_to_dicts(rows)})
 
     def handle_audit(self, query: str) -> None:
-        params = parse_qs(query)
-        limit = min(int(params.get("limit", ["200"])[0]), 1000)
+        limit = parse_limit(query, 200, 1000)
         rows = high_risk_actions(limit)
         self.send_json({"ok": True, "rows": rows})
 
@@ -1629,46 +1771,52 @@ class DashboardHandler(BaseHTTPRequestHandler):
         advert = validate_campaign_with_api(campaign_id)
         api_name = campaign_name(advert)
         name = (body.get("name") or api_name or str(campaign_id)).strip()
-        config.setdefault("campaigns", []).append({
-            "id": campaign_id,
-            "name": name,
-            "enabled": True,
-            "auto_start_zero_budget": bool(body.get("auto_start_zero_budget", True)),
-        })
-        save_config(config)
-        record_config_change(
-            "campaign_whitelist_add",
-            campaign_id,
-            None,
-            config["campaigns"][-1],
-            "web_add_campaign_whitelist",
-        )
-        self.send_json({"ok": True, "campaign": config["campaigns"][-1]})
+        with CONFIG_WRITE_LOCK:
+            config = read_config(CONFIG_PATH)
+            if any(int(c["id"]) == campaign_id for c in config.get("campaigns", [])):
+                raise ValueError("campaign already exists")
+            campaign = {
+                "id": campaign_id,
+                "name": name,
+                "enabled": True,
+                "auto_start_zero_budget": bool(body.get("auto_start_zero_budget", True)),
+            }
+            config.setdefault("campaigns", []).append(campaign)
+            save_config_change(
+                config,
+                "campaign_whitelist_add",
+                campaign_id,
+                None,
+                dict(campaign),
+                "web_add_campaign_whitelist",
+            )
+        self.send_json({"ok": True, "campaign": campaign})
 
     def handle_update_campaign(self) -> None:
         body = read_json_body(self)
         campaign_id = int(body.get("id") or 0)
-        config = read_config(CONFIG_PATH)
-        for campaign in config.get("campaigns", []):
-            if int(campaign["id"]) != campaign_id:
-                continue
-            previous = dict(campaign)
-            if "enabled" in body:
-                campaign["enabled"] = bool(body["enabled"])
-            if "auto_start_zero_budget" in body:
-                campaign["auto_start_zero_budget"] = bool(body["auto_start_zero_budget"])
-            if "name" in body and str(body["name"]).strip():
-                campaign["name"] = str(body["name"]).strip()
-            save_config(config)
-            record_config_change(
-                "campaign_whitelist_update",
-                campaign_id,
-                previous,
-                dict(campaign),
-                "web_update_campaign_whitelist",
-            )
-            self.send_json({"ok": True, "campaign": campaign})
-            return
+        with CONFIG_WRITE_LOCK:
+            config = read_config(CONFIG_PATH)
+            for campaign in config.get("campaigns", []):
+                if int(campaign["id"]) != campaign_id:
+                    continue
+                previous = dict(campaign)
+                if "enabled" in body:
+                    campaign["enabled"] = bool(body["enabled"])
+                if "auto_start_zero_budget" in body:
+                    campaign["auto_start_zero_budget"] = bool(body["auto_start_zero_budget"])
+                if "name" in body and str(body["name"]).strip():
+                    campaign["name"] = str(body["name"]).strip()
+                save_config_change(
+                    config,
+                    "campaign_whitelist_update",
+                    campaign_id,
+                    previous,
+                    dict(campaign),
+                    "web_update_campaign_whitelist",
+                )
+                self.send_json({"ok": True, "campaign": campaign})
+                return
         raise ValueError("计划不在白名单里")
 
     def handle_delete_campaign(self) -> None:
@@ -1689,6 +1837,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "web_delete_campaign_whitelist",
         )
         self.send_json({"ok": True})
+
+
+def _locked_handle_delete_campaign(self: DashboardHandler) -> None:
+    body = read_json_body(self)
+    campaign_id = int(body.get("id") or 0)
+    with CONFIG_WRITE_LOCK:
+        config = read_config(CONFIG_PATH)
+        before = len(config.get("campaigns", []))
+        deleted = next((dict(c) for c in config.get("campaigns", []) if int(c["id"]) == campaign_id), None)
+        config["campaigns"] = [c for c in config.get("campaigns", []) if int(c["id"]) != campaign_id]
+        if len(config["campaigns"]) == before:
+            raise ValueError("campaign is not in whitelist")
+        save_config_change(
+            config,
+            "campaign_whitelist_delete",
+            campaign_id,
+            deleted,
+            None,
+            "web_delete_campaign_whitelist",
+        )
+    self.send_json({"ok": True})
+
+
+DashboardHandler.handle_delete_campaign = _locked_handle_delete_campaign
 
 
 def main() -> None:
