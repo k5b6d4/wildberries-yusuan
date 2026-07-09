@@ -1,4 +1,15 @@
 logs/
 .env
+*.env
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.csv
+*.heartbeat
+*.lock
 *.pyc
 __pycache__/
+.pytest_cache/
