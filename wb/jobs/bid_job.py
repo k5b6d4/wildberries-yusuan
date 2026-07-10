@@ -8,7 +8,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from wb.bids.bid_models import bid_rules
-from wb.core.config_loader import load_config
+from wb.core.config_schema import load_validated_config
 from wb.core.process_lock import SingleInstanceLock
 from wb.core.runtime import write_heartbeat
 from wb.core.security import load_dotenv
@@ -62,13 +62,17 @@ def main() -> None:
     run_recommendations = not args.search_only
     if args.apply and not (args.search_only or args.recommendation_only or args.apply_both_bid_scopes):
         raise SystemExit("--apply requires --search-only, --recommendation-only, or --apply-both-bid-scopes.")
+    config = load_validated_config(config_path)
     db = init_bid_db(root)
 
     lock = SingleInstanceLock(root / "logs" / "bid_monitor.lock")
     lock.acquire()
 
     while True:
-        config = load_config(config_path)
+        try:
+            config = load_validated_config(config_path)
+        except Exception as exc:
+            print(f"config_reload_failed_using_previous_config: {exc}")
         timezone = ZoneInfo(config.get("timezone", "Europe/Moscow"))
         write_heartbeat(root, datetime.now(timezone), BID_HEARTBEAT_FILE)
         try:

@@ -1,7 +1,7 @@
 """Config schema validation.
 
-Validation is available to tests and future services. It is not wired into the
-current monitor startup path yet, so phase 9 does not change runtime behavior.
+Validation is used by runtime jobs, dashboard config writes, API helpers, and
+tests so malformed config fails before budget or bid writes can be evaluated.
 """
 
 from pathlib import Path
@@ -34,6 +34,16 @@ REQUIRED_RULE_KEYS = {
     "start_verify_confirm_attempts",
     "start_verify_confirm_interval_seconds",
     "heartbeat_stale_seconds",
+}
+
+OPTIONAL_RULE_DELAY_KEYS = {
+    "adverts_stage_wait_seconds",
+    "stats_stage_wait_seconds",
+    "stock_stage_wait_seconds",
+    "stock_cache_ttl_seconds",
+    "budget_request_interval_seconds",
+    "stats_recheck_wait_seconds",
+    "action_request_interval_seconds",
 }
 
 REQUIRED_BID_KEYS = {
@@ -156,6 +166,9 @@ def validate_rules(rules: dict[str, Any]) -> None:
     _positive_int(rules["start_verify_confirm_attempts"], "rules.start_verify_confirm_attempts")
     _positive_int(rules["start_verify_confirm_interval_seconds"], "rules.start_verify_confirm_interval_seconds")
     _positive_int(rules["heartbeat_stale_seconds"], "rules.heartbeat_stale_seconds")
+    for key in OPTIONAL_RULE_DELAY_KEYS:
+        if key in rules:
+            _positive_number(rules[key], f"rules.{key}", allow_zero=True)
 
 
 def validate_bid_automation(bid_automation: dict[str, Any]) -> None:

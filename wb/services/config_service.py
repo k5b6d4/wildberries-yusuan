@@ -13,13 +13,15 @@ from typing import Any
 import os
 
 from wb.core.config_loader import load_config
+from wb.core.config_schema import validate_config
 
 
 def read_config(config_path: str | Path) -> dict[str, Any]:
-    return load_config(Path(config_path))
+    return validate_config(load_config(Path(config_path)))
 
 
 def write_config_atomic(config: dict[str, Any], config_path: str | Path, backup_dir: str | Path | None = None) -> Path:
+    validate_config(config)
     path = Path(config_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if backup_dir is not None and path.exists():

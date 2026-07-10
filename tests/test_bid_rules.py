@@ -7,7 +7,7 @@ from unittest.mock import patch
 from wb.bids.bid_models import CampaignContext, bid_rules
 from wb.bids.recommendation_bid_rules import recommendation_plan_for_context
 from wb.bids.search_keyword_bid_rules import assess_bid_effect, grade_target
-from wb.storage.bid_sqlite_store import init_bid_db, log_bid_action
+from wb.storage.bid_sqlite_store import daily_bid_action_count, init_bid_db, log_bid_action, recent_bid_action
 
 
 class BidRuleTests(unittest.TestCase):
@@ -153,7 +153,8 @@ class BidRuleTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             db = init_bid_db(Path(tmp))
             with patch("wb.bids.recommendation_bid_rules.campaign_stats_summary", return_value={}):
-                plan = recommendation_plan_for_context("token", ctx, bid_rules({}), db, now, "2026-07-03")
+                rules = bid_rules({"bid_automation": {"recommendation_daily_change_limit": 5}})
+                plan = recommendation_plan_for_context("token", ctx, rules, db, now, "2026-07-03")
             db.close()
 
         self.assertEqual(plan.decision, "hold")
@@ -195,14 +196,15 @@ class BidRuleTests(unittest.TestCase):
                 },
             )
             with patch("wb.bids.recommendation_bid_rules.campaign_stats_summary", return_value={}):
-                plan = recommendation_plan_for_context("token", ctx, bid_rules({}), db, now, "2026-07-03")
+                rules = bid_rules({"bid_automation": {"recommendation_daily_change_limit": 5}})
+                plan = recommendation_plan_for_context("token", ctx, rules, db, now, "2026-07-03")
             db.close()
 
         self.assertEqual(plan.decision, "change")
         self.assertEqual(plan.target_bid, 470)
         self.assertIn("daypart_low_traffic_decrease_allowed", plan.reason)
 
-    def test_recommendation_daily_limit_zero_means_unlimited(self) -> None:
+    def test_recommendation_daily_limit_zero_disables_changes(self) -> None:
         now = datetime(2026, 7, 3, 12, tzinfo=timezone.utc)
         ctx = CampaignContext(
             campaign_id=37073953,
@@ -242,8 +244,8 @@ class BidRuleTests(unittest.TestCase):
                 plan = recommendation_plan_for_context("token", ctx, rules, db, now, "2026-07-03")
             db.close()
 
-        self.assertEqual(plan.decision, "change")
-        self.assertNotEqual(plan.reason, "daily_change_limit")
+        self.assertEqual(plan.decision, "hold")
+        self.assertEqual(plan.reason, "recommendation_daily_change_limit_disabled")
 
     def test_recommendation_two_hour_cooldown_still_blocks_recent_change(self) -> None:
         now = datetime(2026, 7, 3, 12, tzinfo=timezone.utc)
@@ -279,13 +281,47 @@ class BidRuleTests(unittest.TestCase):
                     "message": "{}",
                 },
             )
-            rules = bid_rules({"bid_automation": {"recommendation_daily_change_limit": 0, "recommendation_cooldown_seconds": 7200}})
+            rules = bid_rules({"bid_automation": {"recommendation_daily_change_limit": 5, "recommendation_cooldown_seconds": 7200}})
             with patch("wb.bids.recommendation_bid_rules.campaign_stats_summary", return_value={}):
                 plan = recommendation_plan_for_context("token", ctx, rules, db, now, "2026-07-03")
             db.close()
 
         self.assertEqual(plan.decision, "hold")
         self.assertEqual(plan.reason, "cooldown")
+
+    def test_bid_guardrails_count_failed_live_write_attempts(self) -> None:
+        now = datetime(2026, 7, 3, 12, tzinfo=timezone.utc)
+        with TemporaryDirectory() as tmp:
+            db = init_bid_db(Path(tmp))
+            log_bid_action(
+                db,
+                {
+                    "action_date": "2026-07-03",
+                    "checked_at": (now - timedelta(minutes=30)).isoformat(),
+                    "rule_name": "search_keyword_bid_1.0",
+                    "campaign_id": 37073953,
+                    "campaign_name": "search",
+                    "nm_id": 123,
+                    "placement": "search",
+                    "norm_query": "keyword",
+                    "action": "set_keyword_bid",
+                    "previous_bid": 400,
+                    "new_bid": 500,
+                    "delta": 100,
+                    "dry_run": "false",
+                    "success": "false",
+                    "message": '{"api_response": {"error": "verify down"}}',
+                },
+            )
+
+            self.assertEqual(
+                daily_bid_action_count(db, "search_keyword_bid_1.0", "2026-07-03", 37073953, 123, "search", "keyword"),
+                1,
+            )
+            self.assertIsNotNone(
+                recent_bid_action(db, "search_keyword_bid_1.0", 37073953, 123, "search", "keyword", now, 7200)
+            )
+            db.close()
 
     def test_a_r76_poor_post_action_effect_downshifts_to_r61(self) -> None:
         now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)

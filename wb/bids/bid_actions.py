@@ -43,9 +43,14 @@ def set_keyword_bids(
                 }
             ]
         }
-        payload = request_json("POST", f"{ADVERT_API}/adv/v0/normquery/bids", token, body)
-        result["success"].extend(payload.get("success") or [])
-        result["failed"].extend(payload.get("failed") or [])
+        try:
+            payload = request_json("POST", f"{ADVERT_API}/adv/v0/normquery/bids", token, body)
+            if not isinstance(payload, dict):
+                raise TypeError(f"unexpected keyword bid response: {type(payload).__name__}")
+            result["success"].extend(payload.get("success") or [])
+            result["failed"].extend(payload.get("failed") or [])
+        except Exception as exc:
+            result["failed"].append({"norm_query": plan.keyword, "error": str(exc)})
         if index < len(changes) - 1 and write_delay_seconds > 0:
             time.sleep(write_delay_seconds)
     return result
@@ -179,14 +184,20 @@ def apply_keyword_plans(
         )
         success_keywords = {item.get("norm_query") for item in response.get("success") or []}
         failed_by_keyword = {item.get("norm_query"): item for item in response.get("failed") or []}
-        verified = verify_keyword_bids(token, ctx.campaign_id, ctx.nm_id, changes, [int(x) for x in rules["verify_delays_seconds"]])
+        verification_error = ""
+        try:
+            verified = verify_keyword_bids(token, ctx.campaign_id, ctx.nm_id, changes, [int(x) for x in rules["verify_delays_seconds"]])
+        except Exception as exc:
+            verified = {}
+            verification_error = str(exc)
         for plan in changes:
             api_success = plan.keyword in success_keywords
             actual_bid = verified.get(plan.keyword)
-            success = api_success and actual_bid == plan.target_bid
+            success = actual_bid == plan.target_bid
             message = {
                 "api_response": "success" if api_success else failed_by_keyword.get(plan.keyword),
                 "verified_bid": actual_bid,
+                "verification_error": verification_error,
                 "reason": plan.reason,
                 "score": plan.score,
                 "grade": plan.grade,

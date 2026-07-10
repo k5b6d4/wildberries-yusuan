@@ -67,6 +67,24 @@ def init_bid_db(root: Path) -> sqlite3.Connection:
         )
         """
     )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_bid_actions_daily_scope
+        ON bid_actions(action_date, rule_name, campaign_id, nm_id, placement, norm_query, dry_run)
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_bid_actions_recent_scope
+        ON bid_actions(rule_name, campaign_id, nm_id, placement, norm_query, dry_run, checked_at)
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_bid_checks_context_checked
+        ON bid_checks(rule_name, campaign_id, nm_id, placement, norm_query, checked_at, dry_run)
+        """
+    )
     db.commit()
     return db
 
@@ -153,7 +171,6 @@ def recent_bid_action(
           AND nm_id = ?
           AND placement = ?
           AND COALESCE(norm_query, '') = COALESCE(?, '')
-          AND success = 'true'
           AND dry_run = 'false'
           AND checked_at >= ?
         ORDER BY checked_at DESC
@@ -182,7 +199,6 @@ def daily_bid_action_count(
           AND nm_id = ?
           AND placement = ?
           AND COALESCE(norm_query, '') = COALESCE(?, '')
-          AND success = 'true'
           AND dry_run = 'false'
         """,
         (day, rule_name, campaign_id, nm_id, placement, norm_query or ""),
