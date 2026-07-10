@@ -9,6 +9,7 @@ import urllib.request
 
 ADVERT_API = "https://advert-api.wildberries.ru"
 STATISTICS_API = "https://statistics-api.wildberries.ru"
+SELLER_ANALYTICS_API = "https://seller-analytics-api.wildberries.ru"
 
 
 class ApiError(RuntimeError):
@@ -91,7 +92,45 @@ def get_stats(token: str, ids: list[int], day: str) -> dict[int, dict[str, Any]]
     return result
 
 
-def get_stock_by_nm(token: str) -> dict[int, dict[str, Any]]:
+def get_campaign_stock_by_nm(token: str, nm_ids: list[int]) -> dict[int, dict[str, Any]]:
+    if not nm_ids:
+        return {}
+
+    unique_nm_ids = sorted({int(nm_id) for nm_id in nm_ids})
+    result: dict[int, dict[str, Any]] = {
+        nm_id: {"quantity": 0, "quantityFull": 0, "skus": set()} for nm_id in unique_nm_ids
+    }
+    limit = 250000
+    offset = 0
+    while True:
+        body = {"nmIds": unique_nm_ids, "limit": limit, "offset": offset}
+        payload = request_json(
+            "POST",
+            f"{SELLER_ANALYTICS_API}/api/analytics/v1/stocks-report/wb-warehouses",
+            token,
+            body,
+        )
+        items = ((payload or {}).get("data") or {}).get("items") if isinstance(payload, dict) else []
+        for item in items or []:
+            nm_id = item.get("nmId")
+            if nm_id is None:
+                continue
+            row = result.setdefault(int(nm_id), {"quantity": 0, "quantityFull": 0, "skus": set()})
+            quantity = int(item.get("quantity") or 0)
+            in_way_to_client = int(item.get("inWayToClient") or 0)
+            in_way_from_client = int(item.get("inWayFromClient") or 0)
+            row["quantity"] += quantity
+            row["quantityFull"] += quantity + in_way_to_client + in_way_from_client
+        if not items or len(items) < limit:
+            break
+        offset += limit
+    return result
+
+
+def get_stock_by_nm(token: str, nm_ids: list[int] | None = None) -> dict[int, dict[str, Any]]:
+    if nm_ids is not None:
+        return get_campaign_stock_by_nm(token, nm_ids)
+
     qs = urllib.parse.urlencode({"dateFrom": "2019-01-01"})
     payload = request_json("GET", f"{STATISTICS_API}/api/v1/supplier/stocks?{qs}", token)
     result: dict[int, dict[str, Any]] = {}
@@ -118,11 +157,13 @@ legacy_get_stock_by_nm = get_stock_by_nm
 __all__ = [
     "ADVERT_API",
     "STATISTICS_API",
+    "SELLER_ANALYTICS_API",
     "ApiError",
     "request_json",
     "get_adverts",
     "get_budget",
     "get_stats",
+    "get_campaign_stock_by_nm",
     "get_stock_by_nm",
     "legacy_api_request",
     "legacy_request_json",

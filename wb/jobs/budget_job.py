@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 from zoneinfo import ZoneInfo
 
-from wb.core.config_loader import load_config
+from wb.core.config_schema import load_validated_config
 from wb.core.process_lock import SingleInstanceLock
 from wb.core.runtime import write_heartbeat
 from wb.core.security import load_dotenv
@@ -26,7 +26,7 @@ def main() -> None:
     root = Path(__file__).resolve().parents[2]
     load_dotenv(root / ".env")
     config_path = (root / args.config).resolve() if not Path(args.config).is_absolute() else Path(args.config)
-    config = load_config(config_path)
+    config = load_validated_config(config_path)
     token = os.environ.get("WB_API_TOKEN")
     if not token:
         raise SystemExit("WB_API_TOKEN is not set.")
@@ -39,7 +39,7 @@ def main() -> None:
     while True:
         try:
             try:
-                config = load_config(config_path)
+                config = load_validated_config(config_path)
             except Exception as exc:
                 now = datetime.now(timezone)
                 message = f"config_reload_failed_using_previous_config: {exc}"

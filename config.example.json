@@ -4,7 +4,7 @@
   "check_interval_seconds": 300,
   "rules": {
     "topup_amount": 1000,
-    "budget_trigger_lt": 150,
+    "budget_trigger_lt": 300,
     "stock_min": 30,
     "stock_skip_prefixes": [
       "RDYJ"
@@ -29,7 +29,14 @@
     ],
     "start_verify_confirm_attempts": 3,
     "start_verify_confirm_interval_seconds": 10,
-    "heartbeat_stale_seconds": 600
+    "heartbeat_stale_seconds": 1200,
+    "adverts_stage_wait_seconds": 3,
+    "stats_stage_wait_seconds": 8,
+    "stock_stage_wait_seconds": 15,
+    "stock_cache_ttl_seconds": 1800,
+    "budget_request_interval_seconds": 2,
+    "stats_recheck_wait_seconds": 5,
+    "action_request_interval_seconds": 5
   },
   "bid_automation": {
     "monitor_interval_seconds": 1800,

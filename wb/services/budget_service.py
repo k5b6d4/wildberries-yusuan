@@ -41,6 +41,540 @@ from wb.storage.sqlite_store import (
 PERFORMANCE_RECHECK_BLOCKERS = {"spend_share_too_high", "no_order_spend_limit"}
 
 
+def rule_delay_seconds(rules: dict[str, Any], key: str, default: float = 0) -> float:
+    value = rules.get(key, default)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return float(default)
+    return max(0.0, float(value))
+
+
+def sleep_with_heartbeat(root: Path, timezone: ZoneInfo, seconds: float) -> None:
+    if seconds <= 0:
+        return
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 5))
+        write_heartbeat(root, datetime.now(timezone))
+
+
+def log_api_stage(
+    db: sqlite3.Connection,
+    timezone: ZoneInfo,
+    stage: str,
+    status: str,
+    elapsed_seconds: float,
+    wait_seconds: float = 0,
+    details: dict[str, Any] | None = None,
+) -> None:
+    payload = {
+        "stage": stage,
+        "status": status,
+        "elapsed_seconds": round(elapsed_seconds, 2),
+        "wait_seconds": round(wait_seconds, 2),
+    }
+    if details:
+        payload.update(details)
+    level = "info" if status == "success" else "warning"
+    log_system_event(
+        db,
+        datetime.now(timezone).isoformat(timespec="seconds"),
+        level,
+        f"budget_api_stage: {json.dumps(payload, ensure_ascii=False)}",
+    )
+
+
+def fetch_stage(
+    db: sqlite3.Connection,
+    timezone: ZoneInfo,
+    root: Path,
+    stage: str,
+    wait_seconds: float,
+    details: dict[str, Any],
+    fetch: Any,
+) -> Any:
+    started = time.monotonic()
+    try:
+        result = fetch()
+    except Exception as exc:
+        log_api_stage(
+            db,
+            timezone,
+            stage,
+            "failed",
+            time.monotonic() - started,
+            0,
+            {**details, "error": str(exc)},
+        )
+        raise
+    log_api_stage(db, timezone, stage, "success", time.monotonic() - started, wait_seconds, details)
+    sleep_with_heartbeat(root, timezone, wait_seconds)
+    return result
+
+
+def fetch_campaign_budgets(
+    token: str,
+    campaign_items: list[dict[str, Any]],
+    rules: dict[str, Any],
+    db: sqlite3.Connection,
+    timezone: ZoneInfo,
+    root: Path,
+) -> dict[int, float | None]:
+    budgets: dict[int, float | None] = {}
+    interval_seconds = rule_delay_seconds(rules, "budget_request_interval_seconds", 0)
+    started = time.monotonic()
+    for index, item in enumerate(campaign_items):
+        campaign_id = int(item["id"])
+        try:
+            budget = get_budget(token, campaign_id)
+        except Exception as exc:
+            log_api_stage(
+                db,
+                timezone,
+                "budgets",
+                "failed",
+                time.monotonic() - started,
+                0,
+                {
+                    "campaign_id": campaign_id,
+                    "campaign_count": len(campaign_items),
+                    "completed_count": index,
+                    "error": str(exc),
+                },
+            )
+            raise
+        budget_total = budget.get("total") if isinstance(budget, dict) else None
+        budgets[campaign_id] = float(budget_total) if isinstance(budget_total, (int, float)) else None
+        if index < len(campaign_items) - 1:
+            sleep_with_heartbeat(root, timezone, interval_seconds)
+    log_api_stage(
+        db,
+        timezone,
+        "budgets",
+        "success",
+        time.monotonic() - started,
+        interval_seconds,
+        {"campaign_count": len(campaign_items)},
+    )
+    return budgets
+
+
+def campaign_nm_ids_from_adverts(adverts: dict[int, dict[str, Any]]) -> list[int]:
+    nm_ids: set[int] = set()
+    for advert in adverts.values():
+        for nm in advert.get("nm_settings") or []:
+            nm_id = nm.get("nm_id") or nm.get("nmId")
+            if nm_id is not None:
+                nm_ids.add(int(nm_id))
+    return sorted(nm_ids)
+
+
+def filter_stock_by_nm_ids(
+    stock_by_nm: dict[int, dict[str, Any]],
+    nm_ids: list[int],
+) -> dict[int, dict[str, Any]]:
+    requested = {int(nm_id) for nm_id in nm_ids}
+    return {nm_id: row for nm_id, row in stock_by_nm.items() if nm_id in requested}
+
+
+def missing_stock_nm_ids(stock_by_nm: dict[int, dict[str, Any]], nm_ids: list[int]) -> list[int]:
+    existing = set(stock_by_nm)
+    return [int(nm_id) for nm_id in nm_ids if int(nm_id) not in existing]
+
+
+def merge_stock_skus_from_cache(
+    stock_by_nm: dict[int, dict[str, Any]],
+    cached_stock_by_nm: dict[int, dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    for nm_id, row in stock_by_nm.items():
+        cached_skus = (cached_stock_by_nm.get(nm_id) or {}).get("skus") or set()
+        if cached_skus and not row.get("skus"):
+            row["skus"] = set(str(sku) for sku in cached_skus)
+    return stock_by_nm
+
+
+def normalize_stock_cache(stock_by_nm: dict[int, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    normalized: dict[str, dict[str, Any]] = {}
+    for nm_id, row in stock_by_nm.items():
+        skus = row.get("skus") or []
+        normalized[str(nm_id)] = {
+            "quantity": int(row.get("quantity") or 0),
+            "quantityFull": int(row.get("quantityFull") or 0),
+            "skus": sorted(str(sku) for sku in skus),
+        }
+    return normalized
+
+
+def restore_stock_cache(rows: dict[str, dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    restored: dict[int, dict[str, Any]] = {}
+    for nm_id, row in rows.items():
+        restored[int(nm_id)] = {
+            "quantity": int(row.get("quantity") or 0),
+            "quantityFull": int(row.get("quantityFull") or 0),
+            "skus": set(str(sku) for sku in row.get("skus") or []),
+        }
+    return restored
+
+
+def stock_cache_from_latest_checks(
+    db: sqlite3.Connection,
+    before_at: datetime | None = None,
+) -> tuple[datetime, dict[int, dict[str, Any]]] | None:
+    cutoff = before_at.isoformat(timespec="seconds") if before_at else None
+    latest = db.execute(
+        """
+        SELECT max(checked_at)
+        FROM checks
+        WHERE quantity IS NOT NULL
+          AND quantity != ''
+          AND nm_ids IS NOT NULL
+          AND nm_ids != ''
+          AND (? IS NULL OR checked_at <= ?)
+        """,
+        (cutoff, cutoff),
+    ).fetchone()[0]
+    if not latest:
+        return None
+
+    rows = db.execute(
+        """
+        SELECT nm_ids, skus, quantity, quantity_full
+        FROM checks
+        WHERE checked_at = ?
+          AND quantity IS NOT NULL
+          AND quantity != ''
+          AND nm_ids IS NOT NULL
+          AND nm_ids != ''
+        """,
+        (latest,),
+    ).fetchall()
+    stock_by_nm: dict[int, dict[str, Any]] = {}
+    for nm_ids_raw, skus_raw, quantity_raw, quantity_full_raw in rows:
+        nm_ids = [int(part) for part in str(nm_ids_raw).split("|") if part.strip()]
+        if not nm_ids:
+            continue
+        skus = {part for part in str(skus_raw or "").split("|") if part}
+        quantity = int(quantity_raw or 0)
+        quantity_full = int(quantity_full_raw or 0)
+        stock_by_nm[nm_ids[0]] = {
+            "quantity": quantity,
+            "quantityFull": quantity_full,
+            "skus": skus,
+        }
+        for nm_id in nm_ids[1:]:
+            stock_by_nm.setdefault(nm_id, {"quantity": 0, "quantityFull": 0, "skus": set(skus)})
+
+    if not stock_by_nm:
+        return None
+    return datetime.fromisoformat(str(latest)), stock_by_nm
+
+
+def load_stock_cache(root: Path) -> tuple[datetime, dict[int, dict[str, Any]]] | None:
+    path = root / "logs" / "stock_cache.json"
+    if not path.exists():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not payload.get("fetched_at"):
+        return None
+    fetched_at = datetime.fromisoformat(str(payload["fetched_at"]))
+    rows = payload.get("stock_by_nm") or {}
+    if not isinstance(rows, dict):
+        return None
+    return fetched_at, restore_stock_cache(rows)
+
+
+def load_stock_last_attempt(root: Path) -> datetime | None:
+    path = root / "logs" / "stock_cache.json"
+    if not path.exists():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    raw = payload.get("last_attempt_at") or payload.get("fetched_at")
+    if not raw:
+        return None
+    return datetime.fromisoformat(str(raw))
+
+
+def write_stock_cache_payload(root: Path, payload: dict[str, Any]) -> None:
+    path = root / "logs" / "stock_cache.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def save_stock_attempt(root: Path, timezone: ZoneInfo, error: str) -> None:
+    path = root / "logs" / "stock_cache.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except Exception:
+        payload = {}
+    payload["last_attempt_at"] = datetime.now(timezone).isoformat(timespec="seconds")
+    payload["last_attempt_error"] = error
+    write_stock_cache_payload(root, payload)
+
+
+def save_stock_cache(root: Path, timezone: ZoneInfo, stock_by_nm: dict[int, dict[str, Any]]) -> None:
+    fetched_at = datetime.now(timezone).isoformat(timespec="seconds")
+    payload = {
+        "fetched_at": fetched_at,
+        "last_attempt_at": fetched_at,
+        "last_attempt_error": "",
+        "stock_by_nm": normalize_stock_cache(stock_by_nm),
+    }
+    write_stock_cache_payload(root, payload)
+
+
+def use_stale_stock_cache(
+    db: sqlite3.Connection,
+    timezone: ZoneInfo,
+    started: float,
+    source: str,
+    fetched_at: datetime,
+    stock_by_nm: dict[int, dict[str, Any]],
+    ttl_seconds: float,
+    extra: dict[str, Any] | None = None,
+) -> dict[int, dict[str, Any]]:
+    age_seconds = max(0.0, (datetime.now(timezone) - fetched_at.astimezone(timezone)).total_seconds())
+    details = {
+        "source": source,
+        "age_seconds": round(age_seconds, 2),
+        "ttl_seconds": round(ttl_seconds, 2),
+        "nm_count": len(stock_by_nm),
+    }
+    if extra:
+        details.update(extra)
+    log_api_stage(db, timezone, "stock_cache_stale", "success", time.monotonic() - started, 0, details)
+    return stock_by_nm
+
+
+def fetch_stock_with_cache(
+    token: str,
+    nm_ids: list[int],
+    rules: dict[str, Any],
+    db: sqlite3.Connection,
+    timezone: ZoneInfo,
+    root: Path,
+) -> dict[int, dict[str, Any]]:
+    requested_nm_ids = sorted({int(nm_id) for nm_id in nm_ids})
+    ttl_seconds = rule_delay_seconds(rules, "stock_cache_ttl_seconds", 0)
+    started = time.monotonic()
+    try:
+        cache = load_stock_cache(root)
+        if cache is not None:
+            fetched_at, stock_by_nm = cache
+            cache = (fetched_at, filter_stock_by_nm_ids(stock_by_nm, requested_nm_ids))
+    except Exception as exc:
+        cache = None
+        log_api_stage(
+            db,
+            timezone,
+            "stock_cache",
+            "failed",
+            time.monotonic() - started,
+            0,
+            {"error": str(exc)},
+        )
+    try:
+        last_attempt_at = load_stock_last_attempt(root)
+    except Exception as exc:
+        last_attempt_at = None
+        log_api_stage(
+            db,
+            timezone,
+            "stock_cache_attempt",
+            "failed",
+            time.monotonic() - started,
+            0,
+            {"error": str(exc)},
+        )
+    cache_source = "file"
+    if cache is None:
+        cache = stock_cache_from_latest_checks(db, last_attempt_at)
+        cache_source = "checks"
+        if cache is not None:
+            fetched_at, stock_by_nm = cache
+            cache = (fetched_at, filter_stock_by_nm_ids(stock_by_nm, requested_nm_ids))
+        if cache is not None:
+            fetched_at, stock_by_nm = cache
+            log_api_stage(
+                db,
+                timezone,
+                "stock_cache_recovered",
+                "success",
+                time.monotonic() - started,
+                0,
+                {
+                    "source": cache_source,
+                    "fetched_at": fetched_at.isoformat(timespec="seconds"),
+                    "cutoff": last_attempt_at.isoformat(timespec="seconds") if last_attempt_at else "",
+                    "nm_count": len(stock_by_nm),
+                    "requested_nm_count": len(requested_nm_ids),
+                },
+            )
+    if cache and ttl_seconds > 0:
+        fetched_at, stock_by_nm = cache
+        missing_nm_ids = missing_stock_nm_ids(stock_by_nm, requested_nm_ids)
+        age_seconds = max(0.0, (datetime.now(timezone) - fetched_at.astimezone(timezone)).total_seconds())
+        if age_seconds < ttl_seconds and not missing_nm_ids:
+            log_api_stage(
+                db,
+                timezone,
+                "stock_cache",
+                "success",
+                time.monotonic() - started,
+                0,
+                {
+                    "age_seconds": round(age_seconds, 2),
+                    "ttl_seconds": round(ttl_seconds, 2),
+                    "nm_count": len(stock_by_nm),
+                    "requested_nm_count": len(requested_nm_ids),
+                },
+            )
+            return stock_by_nm
+        if age_seconds < ttl_seconds:
+            log_api_stage(
+                db,
+                timezone,
+                "stock_cache",
+                "partial",
+                time.monotonic() - started,
+                0,
+                {
+                    "age_seconds": round(age_seconds, 2),
+                    "ttl_seconds": round(ttl_seconds, 2),
+                    "nm_count": len(stock_by_nm),
+                    "requested_nm_count": len(requested_nm_ids),
+                    "missing_nm_count": len(missing_nm_ids),
+                },
+            )
+        else:
+            log_api_stage(
+                db,
+                timezone,
+                "stock_cache",
+                "expired",
+                time.monotonic() - started,
+                0,
+                {
+                    "age_seconds": round(age_seconds, 2),
+                    "ttl_seconds": round(ttl_seconds, 2),
+                    "nm_count": len(stock_by_nm),
+                    "requested_nm_count": len(requested_nm_ids),
+                },
+            )
+    elif cache and ttl_seconds <= 0:
+        fetched_at, stock_by_nm = cache
+        missing_nm_ids = missing_stock_nm_ids(stock_by_nm, requested_nm_ids)
+        if missing_nm_ids:
+            log_api_stage(
+                db,
+                timezone,
+                "stock_cache",
+                "partial",
+                time.monotonic() - started,
+                0,
+                {
+                    "ttl_seconds": round(ttl_seconds, 2),
+                    "nm_count": len(stock_by_nm),
+                    "requested_nm_count": len(requested_nm_ids),
+                    "missing_nm_count": len(missing_nm_ids),
+                },
+            )
+        else:
+            log_api_stage(
+                db,
+                timezone,
+                "stock_cache",
+                "disabled",
+                time.monotonic() - started,
+                0,
+                {
+                    "ttl_seconds": round(ttl_seconds, 2),
+                    "nm_count": len(stock_by_nm),
+                    "requested_nm_count": len(requested_nm_ids),
+                },
+            )
+
+    if ttl_seconds > 0 and last_attempt_at:
+        attempt_age_seconds = max(0.0, (datetime.now(timezone) - last_attempt_at.astimezone(timezone)).total_seconds())
+        if attempt_age_seconds < ttl_seconds:
+            if cache is not None:
+                fetched_at, stock_by_nm = cache
+                return use_stale_stock_cache(
+                    db,
+                    timezone,
+                    started,
+                    cache_source,
+                    fetched_at,
+                    stock_by_nm,
+                    ttl_seconds,
+                    {
+                        "reason": "stock_request_cooldown",
+                        "last_attempt_age_seconds": round(attempt_age_seconds, 2),
+                        "requested_nm_count": len(requested_nm_ids),
+                    },
+                )
+            log_api_stage(
+                db,
+                timezone,
+                "stock_cooldown",
+                "blocked",
+                time.monotonic() - started,
+                0,
+                {
+                    "last_attempt_age_seconds": round(attempt_age_seconds, 2),
+                    "ttl_seconds": round(ttl_seconds, 2),
+                    "has_success_cache": bool(cache),
+                    "requested_nm_count": len(requested_nm_ids),
+                },
+            )
+            raise RuntimeError(
+                "stock_request_cooldown: "
+                f"last_attempt_age_seconds={round(attempt_age_seconds, 2)} ttl_seconds={round(ttl_seconds, 2)}"
+            )
+
+    try:
+        stock_by_nm = fetch_stage(
+            db,
+            timezone,
+            root,
+            "stock",
+            rule_delay_seconds(rules, "stock_stage_wait_seconds", 0),
+            {
+                "source": "stocks-report/wb-warehouses",
+                "requested_nm_count": len(requested_nm_ids),
+                "cache_ttl_seconds": round(ttl_seconds, 2),
+            },
+            lambda: get_stock_by_nm(token, requested_nm_ids),
+        )
+    except Exception as exc:
+        save_stock_attempt(root, timezone, str(exc))
+        if cache is not None:
+            fetched_at, cached_stock_by_nm = cache
+            return use_stale_stock_cache(
+                db,
+                timezone,
+                started,
+                cache_source,
+                fetched_at,
+                cached_stock_by_nm,
+                ttl_seconds,
+                {
+                    "reason": "stock_fetch_failed",
+                    "error": str(exc),
+                    "requested_nm_count": len(requested_nm_ids),
+                },
+            )
+        raise
+    if cache is not None:
+        _, cached_stock_by_nm = cache
+        stock_by_nm = merge_stock_skus_from_cache(stock_by_nm, cached_stock_by_nm)
+    save_stock_cache(root, timezone, stock_by_nm)
+    return stock_by_nm
+
+
 def stats_metrics(stat: dict[str, Any]) -> tuple[float, float, int, int, float, float | None]:
     spend = float(stat.get("sum") or 0)
     order_sum = float(stat.get("sum_price") or stat.get("sumPrice") or 0)
@@ -231,12 +765,71 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
     actions_log = root / "logs" / "actions.csv"
     daily_history_log = root / "logs" / "daily_campaign_history.csv"
 
-    adverts = get_adverts(token, ids)
-    stats_by_id = get_stats(token, ids, today)
-    stock_by_nm = get_stock_by_nm(token)
-    duplicate_policy = duplicate_model_policy(config, adverts, stats_by_id, stock_by_nm)
+    campaign_items = enabled_campaigns(config)
+    round_started = time.monotonic()
+    log_system_event(
+        db,
+        now.isoformat(timespec="seconds"),
+        "info",
+        "budget_api_round_start: "
+        + json.dumps(
+            {
+                "campaign_count": len(campaign_items),
+                "adverts_wait_seconds": rule_delay_seconds(rules, "adverts_stage_wait_seconds", 0),
+                "stats_wait_seconds": rule_delay_seconds(rules, "stats_stage_wait_seconds", 0),
+                "stock_wait_seconds": rule_delay_seconds(rules, "stock_stage_wait_seconds", 0),
+                "stock_cache_ttl_seconds": rule_delay_seconds(rules, "stock_cache_ttl_seconds", 0),
+                "budget_request_interval_seconds": rule_delay_seconds(rules, "budget_request_interval_seconds", 0),
+            },
+            ensure_ascii=False,
+        ),
+    )
+    if not campaign_items:
+        log_system_event(
+            db,
+            datetime.now(timezone).isoformat(timespec="seconds"),
+            "info",
+            "budget_api_round_ready: " + json.dumps({"campaign_count": 0, "elapsed_seconds": 0}, ensure_ascii=False),
+        )
+        return
 
-    for item in enabled_campaigns(config):
+    adverts = fetch_stage(
+        db,
+        timezone,
+        root,
+        "adverts",
+        rule_delay_seconds(rules, "adverts_stage_wait_seconds", 0),
+        {"campaign_count": len(ids)},
+        lambda: get_adverts(token, ids),
+    )
+    stats_by_id = fetch_stage(
+        db,
+        timezone,
+        root,
+        "stats_today",
+        rule_delay_seconds(rules, "stats_stage_wait_seconds", 0),
+        {"campaign_count": len(ids), "date": today},
+        lambda: get_stats(token, ids, today),
+    )
+    stock_nm_ids = campaign_nm_ids_from_adverts(adverts)
+    stock_by_nm = fetch_stock_with_cache(token, stock_nm_ids, rules, db, timezone, root)
+    budgets_by_campaign = fetch_campaign_budgets(token, campaign_items, rules, db, timezone, root)
+    duplicate_policy = duplicate_model_policy(config, adverts, stats_by_id, stock_by_nm)
+    log_system_event(
+        db,
+        datetime.now(timezone).isoformat(timespec="seconds"),
+        "info",
+        "budget_api_round_ready: "
+        + json.dumps(
+            {
+                "campaign_count": len(campaign_items),
+                "elapsed_seconds": round(time.monotonic() - round_started, 2),
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    for item in campaign_items:
         campaign_id = int(item["id"])
         configured_name = item["name"]
         checked_at = now.isoformat(timespec="seconds")
@@ -245,10 +838,7 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
             status = advert.get("status")
             nm_ids, quantity, quantity_full, skus = campaign_stock_context(advert, stock_by_nm)
 
-            budget = get_budget(token, campaign_id)
-            budget_total = budget.get("total") if isinstance(budget, dict) else None
-            if not isinstance(budget_total, (int, float)):
-                budget_total = None
+            budget_total = budgets_by_campaign.get(campaign_id)
 
             stat = stats_by_id.get(campaign_id, {})
             spend, order_sum, orders, views, ctr, spend_share = stats_metrics(stat)
@@ -301,7 +891,20 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                 )
                 if should_recheck_stats(decision, status, budget_total, rules, auto_start_zero_budget):
                     try:
-                        fresh_stat = get_stats(token, [campaign_id], today).get(campaign_id, {})
+                        sleep_with_heartbeat(
+                            root,
+                            timezone,
+                            rule_delay_seconds(rules, "stats_recheck_wait_seconds", 0),
+                        )
+                        fresh_stat = fetch_stage(
+                            db,
+                            timezone,
+                            root,
+                            "stats_recheck",
+                            0,
+                            {"campaign_id": campaign_id, "date": today},
+                            lambda: get_stats(token, [campaign_id], today),
+                        ).get(campaign_id, {})
                         fresh_spend, fresh_order_sum, fresh_orders, fresh_views, fresh_ctr, fresh_spend_share = stats_metrics(fresh_stat)
                         fresh_decision = decide(
                             status,
@@ -383,6 +986,11 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
 
             if decision.should_start and not decision.should_topup:
                 print(f"{campaign_id}: start pending zero topup")
+                sleep_with_heartbeat(
+                    root,
+                    timezone,
+                    rule_delay_seconds(rules, "action_request_interval_seconds", 0),
+                )
                 request_start_and_verify(
                     token,
                     campaign_id,
@@ -420,7 +1028,20 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                 continue
 
             # Re-read budget immediately before charging to avoid duplicate top-ups.
-            fresh_budget = get_budget(token, campaign_id)
+            sleep_with_heartbeat(
+                root,
+                timezone,
+                rule_delay_seconds(rules, "action_request_interval_seconds", 0),
+            )
+            fresh_budget = fetch_stage(
+                db,
+                timezone,
+                root,
+                "action_fresh_budget",
+                0,
+                {"campaign_id": campaign_id},
+                lambda: get_budget(token, campaign_id),
+            )
             fresh_total = fresh_budget.get("total") if isinstance(fresh_budget, dict) else None
             if not isinstance(fresh_total, (int, float)):
                 log_action(db, actions_log, {**action_base, "success": "false", "message": "fresh_budget_unreadable"})
@@ -449,7 +1070,20 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                 write_heartbeat(root, datetime.now(timezone))
                 continue
 
-            topup_result = topup_campaign(token, campaign_id, int(rules["topup_amount"]))
+            sleep_with_heartbeat(
+                root,
+                timezone,
+                rule_delay_seconds(rules, "action_request_interval_seconds", 0),
+            )
+            topup_result = fetch_stage(
+                db,
+                timezone,
+                root,
+                "action_topup",
+                0,
+                {"campaign_id": campaign_id, "amount": int(rules["topup_amount"])},
+                lambda: topup_campaign(token, campaign_id, int(rules["topup_amount"])),
+            )
             topup_ok, after_topup_total = wait_for_budget_increase(
                 token,
                 campaign_id,
@@ -478,7 +1112,11 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
             write_heartbeat(root, datetime.now(timezone))
 
             if decision.should_start:
-                time.sleep(3)
+                sleep_with_heartbeat(
+                    root,
+                    timezone,
+                    rule_delay_seconds(rules, "action_request_interval_seconds", 3),
+                )
                 request_start_and_verify(
                     token,
                     campaign_id,

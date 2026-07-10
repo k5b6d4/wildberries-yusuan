@@ -105,6 +105,24 @@ def init_db(root: Path) -> sqlite3.Connection:
         )
         """
     )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_actions_topup_daily
+        ON actions(action_date, action, dry_run, campaign_id)
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_actions_topup_recent
+        ON actions(campaign_id, action, dry_run, checked_at)
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_daily_campaign_history_campaign_checked
+        ON daily_campaign_history(campaign_id, checked_at)
+        """
+    )
     db.commit()
     return db
 
@@ -180,10 +198,7 @@ def campaign_topup_attempt_count(db: sqlite3.Connection, campaign_id: int, windo
           AND action = 'topup'
           AND dry_run = 'false'
           AND checked_at >= ?
-          AND (
-            success = 'true'
-            OR message LIKE '{"deposit_result"%'
-          )
+          AND (success = 'true' OR message LIKE '{"deposit_result"%')
         """,
         (campaign_id, cutoff),
     ).fetchone()
@@ -203,8 +218,8 @@ def pending_zero_topup_start_exists(
         FROM actions
         WHERE campaign_id = ?
           AND action = 'topup'
-          AND success = 'true'
           AND dry_run = 'false'
+          AND (success = 'true' OR message LIKE '{"deposit_result"%')
           AND checked_at >= ?
         ORDER BY id DESC
         LIMIT 1
@@ -247,8 +262,8 @@ def daily_topup_usage(db: sqlite3.Connection, day: str, campaign_id: int) -> dic
         FROM actions
         WHERE action_date = ?
           AND action = 'topup'
-          AND success = 'true'
           AND dry_run = 'false'
+          AND (success = 'true' OR message LIKE '{"deposit_result"%')
         """,
         (day,),
     ).fetchone()
@@ -259,8 +274,8 @@ def daily_topup_usage(db: sqlite3.Connection, day: str, campaign_id: int) -> dic
         WHERE action_date = ?
           AND campaign_id = ?
           AND action = 'topup'
-          AND success = 'true'
           AND dry_run = 'false'
+          AND (success = 'true' OR message LIKE '{"deposit_result"%')
         """,
         (day, campaign_id),
     ).fetchone()

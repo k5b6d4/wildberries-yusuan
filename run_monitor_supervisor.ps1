@@ -1,7 +1,7 @@
 param(
     [int]$RestartDelaySeconds = 10,
     [int]$MaxRestartDelaySeconds = 300,
-    [int]$HeartbeatTimeoutSeconds = 600
+    [int]$HeartbeatTimeoutSeconds = 1200
 )
 
 $ErrorActionPreference = "Stop"

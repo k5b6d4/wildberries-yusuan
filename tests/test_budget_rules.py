@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from wb.budget.budget_models import STATUS_ACTIVE, STATUS_PAUSED
 from wb.budget.budget_rules import decide
-from wb.storage.sqlite_store import campaign_topup_attempt_count, init_db, log_action
+from wb.storage.sqlite_store import campaign_topup_attempt_count, daily_topup_usage, init_db, log_action
 
 
 class BudgetRuleTests(unittest.TestCase):
@@ -180,6 +180,34 @@ class BudgetRuleTests(unittest.TestCase):
 
             self.assertEqual(campaign_topup_attempt_count(db, 100, 1200, now), 2)
             db.close()
+
+    def test_daily_topup_usage_counts_unverified_deposit_attempts_for_caps(self) -> None:
+        timezone = ZoneInfo("Europe/Moscow")
+        now = datetime(2026, 6, 30, 12, 0, tzinfo=timezone)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = init_db(root)
+            actions_log = root / "logs" / "actions.csv"
+            base = {
+                "action_date": "2026-06-30",
+                "checked_at": now.isoformat(timespec="seconds"),
+                "campaign_id": 100,
+                "campaign_name": "test",
+                "action": "topup",
+                "amount": 1000,
+                "dry_run": "false",
+            }
+            log_action(db, actions_log, {**base, "success": "true", "message": '{"deposit_result": {"total": 1000}}'})
+            log_action(db, actions_log, {**base, "success": "false", "message": '{"deposit_result": {"total": 140}}'})
+            log_action(db, actions_log, {**base, "success": "false", "message": "fresh_budget_no_longer_low"})
+
+            usage = daily_topup_usage(db, "2026-06-30", 100)
+            db.close()
+
+        self.assertEqual(usage["account_amount"], 2000)
+        self.assertEqual(usage["account_count"], 2)
+        self.assertEqual(usage["campaign_amount"], 2000)
+        self.assertEqual(usage["campaign_count"], 2)
 
 
 if __name__ == "__main__":
