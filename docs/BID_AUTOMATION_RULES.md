@@ -200,7 +200,14 @@ post order conversion rate
 post CPC
 ```
 
-Default evaluation starts after `24` hours and at least `10` post-action clicks. Low-sample rows are logged as observation only.
+Post-change evaluation uses a staged observation window instead of a fixed wait:
+
+- `0-6h`: observation lock. Do not follow normal small R-price changes; orders or strong clicks protect the current price rather than triggering another chase.
+- `6-12h`: evaluate early only when there is a strong signal: at least `20` post-action clicks or any order.
+- `12-24h`: evaluate once there are at least `10` post-action clicks.
+- `24h+`: release the observation lock. If post-action clicks are still below `10`, log `low_sample` and do not treat the neutral `50` score as a real effect verdict.
+
+Low-sample rows are logged as observation only.
 
 Effect score starts from 50 and is adjusted by post-action orders, cart adds, wasted clicks, CPC deterioration, and conversion deterioration versus the action-time baseline.
 
@@ -219,7 +226,7 @@ Grade-specific follow-up rules:
 - E:
   - Use the conservative disable rule. Effect score is used only as additional evidence, not as a reason to raise bids.
 
-Effect evaluation is logged into `bid_checks.stats_json.bid_effect` and into the following real action message when it causes a downshift or lockout.
+Effect evaluation is logged into `bid_checks.stats_json.bid_effect` and into the following real action message when it causes a downshift, lockout, observation lock, or low-sample release.
 
 ### Search-Level Recommendations
 
@@ -269,13 +276,15 @@ Dayparting never upgrades a keyword. It only caps a selected higher band to a sa
 ### Cooldowns And Execution Limits
 
 - Monitor recommendations and scores every 30 minutes.
-- Default keyword bid cooldown: 90 minutes per campaign/nm/keyword.
-- In cooldown, record recommendation changes but do not follow every fluctuation.
+- Default keyword bid observation protection: up to 24 hours per campaign/nm/keyword after a real write.
+- The 90-minute technical cooldown remains as a short safety fallback, but staged post-change observation takes precedence.
+- During observation protection, record recommendation changes but do not follow normal small R-price fluctuations.
 - There is no per-run upward or downward RUB cap. Once a keyword passes the score, sample, cooldown, and daily-limit gates, its target is written directly to the selected real-time keyword recommendation band plus buffer.
-- Early adjustment is allowed only when the new target differs from the current bid by at least 20% and at least 200 RUB, and the action direction matches the keyword grade:
+- During the first `0-6h`, early adjustment is allowed only for extreme R-price movement: at least `500 RUB`, at least `50%`, and a direction that matches the keyword grade.
+- From `6h` onward inside the observation lock, early adjustment is allowed only when the new target differs from the current bid by at least `20%` and at least `200 RUB`, and the action direction matches the keyword grade:
   - A/B: early upward adjustment allowed only for strong keywords.
   - D/E: early downward adjustment allowed; do not early chase upward movement.
-- Each campaign/nm/keyword should change at most 20 successful times per day.
+- Each campaign/nm/keyword should change at most 6 successful times per day. The 24-hour observation protection normally keeps the real count much lower; this is an anomaly guard.
 - There is no per-run keyword count cap. If multiple keywords need changes in one check, process all eligible keyword changes.
 - Live keyword bid writes are submitted one keyword per request with a 5-second delay between keywords.
 - Disable actions should not be auto-reversed within 24 hours; re-enable only after review or a separate recovery rule.

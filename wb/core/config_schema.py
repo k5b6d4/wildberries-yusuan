@@ -46,6 +46,15 @@ OPTIONAL_RULE_DELAY_KEYS = {
     "action_request_interval_seconds",
 }
 
+OPTIONAL_BID_OBSERVATION_KEYS = {
+    "keyword_effect_min_observation_hours",
+    "keyword_effect_formal_hours",
+    "keyword_effect_max_observation_hours",
+    "keyword_effect_strong_clicks",
+    "keyword_early_adjustment_initial_min_delta",
+    "keyword_early_adjustment_initial_min_pct",
+}
+
 REQUIRED_BID_KEYS = {
     "monitor_interval_seconds",
     "allow_apply_all_campaigns",
@@ -201,6 +210,13 @@ def validate_bid_automation(bid_automation: dict[str, Any]) -> None:
     _positive_number(bid_automation["keyword_effect_min_hours"], "bid_automation.keyword_effect_min_hours", allow_zero=True)
     _positive_number(bid_automation["keyword_effect_lockout_hours"], "bid_automation.keyword_effect_lockout_hours", allow_zero=True)
     _positive_int(bid_automation["keyword_effect_min_clicks"], "bid_automation.keyword_effect_min_clicks", allow_zero=True)
+    for key in OPTIONAL_BID_OBSERVATION_KEYS:
+        if key not in bid_automation:
+            continue
+        if key == "keyword_effect_strong_clicks":
+            _positive_int(bid_automation[key], f"bid_automation.{key}", allow_zero=True)
+        else:
+            _positive_number(bid_automation[key], f"bid_automation.{key}", allow_zero=True)
     _positive_int(bid_automation["keyword_effect_a_r76_min_clicks"], "bid_automation.keyword_effect_a_r76_min_clicks", allow_zero=True)
     _positive_int(bid_automation["keyword_effect_b_r76_min_clicks"], "bid_automation.keyword_effect_b_r76_min_clicks", allow_zero=True)
     _positive_int(bid_automation["keyword_effect_c_r61_min_clicks"], "bid_automation.keyword_effect_c_r61_min_clicks", allow_zero=True)

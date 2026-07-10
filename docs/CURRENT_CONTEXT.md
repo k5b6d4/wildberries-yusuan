@@ -69,15 +69,36 @@ Low-volume, cooldown, daily action limit, and apply scope protections still rema
 Base keyword score decides A/B/C/D/E.
 Post-change effect score decides whether the current bid band is worth keeping.
 Evaluation uses the last successful set_keyword_bid action and the bid_checks snapshot from that action time.
-Default observation gate:
-  at least 24 hours after the action
-  at least 10 post-action clicks
+Observation gate is staged:
+  0-6h: hold normal changes and only collect post-action data
+  6-12h: evaluate only with a strong signal, meaning at least 20 post-action clicks or any order
+  12-24h: evaluate once there are at least 10 post-action clicks
+  24h+: release the observation lock; if clicks are still below 10, mark low_sample rather than treating 50 as a real effect verdict
 A after R76 can downshift to R61 if R76 brings clicks/spend but no conversion lift.
 B after R76 can downshift to R61 if R76 does not produce orders.
 C after R61 can downshift to R50 if it does not produce cart adds/orders.
 D after R50 is marked waste_watch when it keeps spending without cart adds/orders.
 E continues to use the conservative disable rule.
 Effect downshifts have a 48-hour lockout before re-chasing a higher band.
+
+2026-07-10 search keyword observation-lock update:
+
+```text
+Monitor cadence: 30 minutes.
+Same campaign/nm/keyword daily successful write cap: 6.
+After a real keyword bid write, normal small R-price following is protected by a staged observation lock:
+  0-6h: hold
+  6-12h: evaluate only if clicks >= 20 or orders > 0
+  12-24h: evaluate if clicks >= 10
+  24h+: release lock; clicks < 10 becomes low_sample
+Early adjustment exception during the observation lock:
+  0-6h requires target change >= 500 RUB and >= current bid 50%
+  6h+ requires target change >= 200 RUB and >= current bid 20%
+  A/B: upward only
+  D/E: downward only
+  C: no early exception
+The legacy 90-minute cooldown remains only as a short technical fallback after the observation gate allows a write.
+```
 
 2026-07-03 search and recommendation dayparting guard:
 

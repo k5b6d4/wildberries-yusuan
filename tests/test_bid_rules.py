@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from wb.bids.bid_models import CampaignContext, bid_rules
 from wb.bids.recommendation_bid_rules import recommendation_plan_for_context
-from wb.bids.search_keyword_bid_rules import assess_bid_effect, grade_target
+from wb.bids.search_keyword_bid_rules import assess_bid_effect, early_adjustment_allowed, grade_target
 from wb.storage.bid_sqlite_store import daily_bid_action_count, init_bid_db, log_bid_action, recent_bid_action
 
 
@@ -323,6 +323,50 @@ class BidRuleTests(unittest.TestCase):
             )
             db.close()
 
+    def test_initial_observation_phase_requires_extreme_early_adjustment(self) -> None:
+        rules = bid_rules({})
+
+        self.assertFalse(
+            early_adjustment_allowed(
+                current_bid=1000,
+                delta=300,
+                grade="A",
+                rules=rules,
+                phase="0_6h",
+            )
+        )
+        self.assertTrue(
+            early_adjustment_allowed(
+                current_bid=1000,
+                delta=600,
+                grade="A",
+                rules=rules,
+                phase="0_6h",
+            )
+        )
+
+    def test_later_observation_phase_uses_standard_early_adjustment(self) -> None:
+        rules = bid_rules({})
+
+        self.assertTrue(
+            early_adjustment_allowed(
+                current_bid=1000,
+                delta=250,
+                grade="A",
+                rules=rules,
+                phase="6_12h",
+            )
+        )
+        self.assertFalse(
+            early_adjustment_allowed(
+                current_bid=1000,
+                delta=-250,
+                grade="A",
+                rules=rules,
+                phase="6_12h",
+            )
+        )
+
     def test_a_r76_poor_post_action_effect_downshifts_to_r61(self) -> None:
         now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
         action = {"id": 1, "checked_at": (now - timedelta(hours=30)).isoformat(), "previous_bid": 585, "new_bid": 1510, "message": "{}"}
@@ -341,6 +385,102 @@ class BidRuleTests(unittest.TestCase):
 
         self.assertEqual(effect["status"], "downshift")
         self.assertEqual(effect["target_band_override"], "R61")
+
+    def test_post_action_first_six_hours_keeps_observation_lock(self) -> None:
+        now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
+        action = {"id": 11, "checked_at": (now - timedelta(hours=5)).isoformat(), "previous_bid": 585, "new_bid": 1510, "message": "{}"}
+        effect = assess_bid_effect(
+            action,
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000, "atb_rate": 20, "order_cr": 5, "cpc": 10},
+            "R76",
+            {"views": 1200, "clicks": 125, "atbs": 26, "orders": 6, "spend": 1300, "atb_rate": 20.8, "order_cr": 4.8, "cpc": 10.4},
+            "A",
+            "R76",
+            1510,
+            1510,
+            bid_rules({}),
+            now,
+        )
+
+        self.assertEqual(effect["status"], "pending_window")
+        self.assertEqual(effect["observation_phase"], "0_6h")
+        self.assertTrue(effect["lock_active"])
+
+    def test_post_action_six_to_twelve_hours_requires_strong_signal(self) -> None:
+        now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
+        action = {"id": 12, "checked_at": (now - timedelta(hours=8)).isoformat(), "previous_bid": 585, "new_bid": 1510, "message": "{}"}
+        rules = bid_rules({})
+        pending = assess_bid_effect(
+            action,
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000, "atb_rate": 20, "order_cr": 5, "cpc": 10},
+            "R76",
+            {"views": 1100, "clicks": 109, "atbs": 21, "orders": 5, "spend": 1150, "atb_rate": 19.3, "order_cr": 4.6, "cpc": 16.7},
+            "A",
+            "R76",
+            1510,
+            1510,
+            rules,
+            now,
+        )
+        strong = assess_bid_effect(
+            action,
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000, "atb_rate": 20, "order_cr": 5, "cpc": 10},
+            "R76",
+            {"views": 1300, "clicks": 125, "atbs": 26, "orders": 6, "spend": 1350, "atb_rate": 20.8, "order_cr": 4.8, "cpc": 14},
+            "A",
+            "R76",
+            1510,
+            1510,
+            rules,
+            now,
+        )
+
+        self.assertEqual(pending["status"], "pending_window")
+        self.assertEqual(pending["observation_phase"], "6_12h")
+        self.assertTrue(pending["lock_active"])
+        self.assertEqual(strong["status"], "effective")
+        self.assertFalse(strong["lock_active"])
+
+    def test_post_action_after_twelve_hours_evaluates_with_min_clicks(self) -> None:
+        now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
+        action = {"id": 13, "checked_at": (now - timedelta(hours=14)).isoformat(), "previous_bid": 585, "new_bid": 1510, "message": "{}"}
+        effect = assess_bid_effect(
+            action,
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000, "atb_rate": 20, "order_cr": 5, "cpc": 10},
+            "R76",
+            {"views": 1200, "clicks": 112, "atbs": 20, "orders": 5, "spend": 1280, "atb_rate": 17.9, "order_cr": 4.5, "cpc": 23.3},
+            "A",
+            "R76",
+            1510,
+            1510,
+            bid_rules({}),
+            now,
+        )
+
+        self.assertEqual(effect["observation_phase"], "12_24h")
+        self.assertEqual(effect["status"], "neutral")
+        self.assertFalse(effect["lock_active"])
+
+    def test_post_action_after_twenty_four_hours_low_sample_releases_lock(self) -> None:
+        now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
+        action = {"id": 14, "checked_at": (now - timedelta(hours=30)).isoformat(), "previous_bid": 585, "new_bid": 1510, "message": "{}"}
+        effect = assess_bid_effect(
+            action,
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000, "atb_rate": 20, "order_cr": 5, "cpc": 10},
+            "R76",
+            {"views": 1050, "clicks": 103, "atbs": 20, "orders": 5, "spend": 1060, "atb_rate": 19.4, "order_cr": 4.9, "cpc": 20},
+            "A",
+            "R76",
+            1510,
+            1510,
+            bid_rules({}),
+            now,
+        )
+
+        self.assertEqual(effect["status"], "low_sample")
+        self.assertEqual(effect["observation_phase"], "24h_plus")
+        self.assertFalse(effect["lock_active"])
+        self.assertEqual(effect["reason"], "effect_low_sample_release")
 
     def test_c_r61_without_cart_adds_downshifts_to_r50(self) -> None:
         now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)

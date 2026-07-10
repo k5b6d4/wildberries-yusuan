@@ -419,6 +419,69 @@ def score_bid_effect(post_metrics: dict[str, Any], action_metrics: dict[str, Any
     return round(max(0.0, min(100.0, score)), 1)
 
 
+def observation_thresholds(rules: dict[str, Any]) -> dict[str, float | int]:
+    min_hours = float(rules.get("keyword_effect_min_observation_hours", 6))
+    formal_hours = float(rules.get("keyword_effect_formal_hours", 12))
+    max_hours = float(rules.get("keyword_effect_max_observation_hours", rules.get("keyword_effect_min_hours", 24)))
+    min_hours = max(0.0, min_hours)
+    formal_hours = max(min_hours, formal_hours)
+    max_hours = max(formal_hours, max_hours)
+    return {
+        "min_hours": min_hours,
+        "formal_hours": formal_hours,
+        "max_hours": max_hours,
+        "min_clicks": int(rules["keyword_effect_min_clicks"]),
+        "strong_clicks": int(rules.get("keyword_effect_strong_clicks", 20)),
+    }
+
+
+def observation_phase(hours_since: float, thresholds: dict[str, float | int]) -> str:
+    if hours_since < float(thresholds["min_hours"]):
+        return "0_6h"
+    if hours_since < float(thresholds["formal_hours"]):
+        return "6_12h"
+    if hours_since < float(thresholds["max_hours"]):
+        return "12_24h"
+    return "24h_plus"
+
+
+def early_adjustment_allowed(
+    current_bid: float | None,
+    delta: float | None,
+    grade: str | None,
+    rules: dict[str, Any],
+    phase: str | None = None,
+) -> bool:
+    if current_bid is None or delta is None:
+        return False
+    if phase == "0_6h":
+        early_delta = float(
+            rules.get(
+                "keyword_early_adjustment_initial_min_delta",
+                rules["keyword_early_adjustment_min_delta"],
+            )
+        )
+        early_pct = float(
+            rules.get(
+                "keyword_early_adjustment_initial_min_pct",
+                rules["keyword_early_adjustment_min_pct"],
+            )
+        ) / 100
+    else:
+        early_delta = float(rules["keyword_early_adjustment_min_delta"])
+        early_pct = float(rules["keyword_early_adjustment_min_pct"]) / 100
+    if abs(delta) < early_delta or abs(delta) / max(current_bid, 1) < early_pct:
+        return False
+    return (grade in {"A", "B"} and delta > 0) or (grade in {"D", "E"} and delta < 0)
+
+
+def effect_has_strong_signal(post_metrics: dict[str, Any], thresholds: dict[str, float | int]) -> bool:
+    return (
+        post_metrics["orders"] > 0
+        or post_metrics["clicks"] >= int(thresholds["strong_clicks"])
+    )
+
+
 def assess_bid_effect(
     last_action: Any,
     action_metrics: dict[str, Any],
@@ -470,10 +533,16 @@ def assess_bid_effect(
     action_band = str(action_message.get("target_band") or action_band or current_target_band or "")
     post_metrics = metric_delta(current_metrics, action_metrics)
     effect_score = score_bid_effect(post_metrics, action_metrics)
+    thresholds = observation_thresholds(rules)
+    phase = observation_phase(hours_since, thresholds)
+    strong_signal = effect_has_strong_signal(post_metrics, thresholds)
     result: dict[str, Any] = {
         "status": "observing",
         "score": effect_score,
         "hours_since_action": round(hours_since, 2),
+        "observation_phase": phase,
+        "lock_active": False,
+        "strong_signal": strong_signal,
         "last_action_id": row_value(last_action, "id"),
         "last_action_at": row_value(last_action, "checked_at"),
         "last_previous_bid": row_value(last_action, "previous_bid"),
@@ -482,11 +551,28 @@ def assess_bid_effect(
         "current_target_band": current_target_band,
         "post_metrics": post_metrics,
     }
-    if hours_since < float(rules["keyword_effect_min_hours"]):
+    if hours_since < float(thresholds["min_hours"]):
         result["status"] = "pending_window"
+        result["lock_active"] = True
+        result["reason"] = "effect_observation_0_6h"
         return result
-    if post_metrics["clicks"] < int(rules["keyword_effect_min_clicks"]):
+    if hours_since < float(thresholds["formal_hours"]) and not strong_signal:
+        result["status"] = "pending_window"
+        result["lock_active"] = True
+        result["reason"] = "effect_observation_6_12h"
+        return result
+    if (
+        hours_since < float(thresholds["max_hours"])
+        and post_metrics["clicks"] < int(thresholds["min_clicks"])
+        and not strong_signal
+    ):
+        result["status"] = "pending_window"
+        result["lock_active"] = True
+        result["reason"] = "effect_observation_12_24h"
+        return result
+    if post_metrics["clicks"] < int(thresholds["min_clicks"]) and not strong_signal:
         result["status"] = "low_sample"
+        result["reason"] = "effect_low_sample_release"
         return result
 
     grade = grade or ""
@@ -609,12 +695,30 @@ def keyword_plans_for_context(
                 reason += f"|{bid_effect.get('reason')}"
             else:
                 reason += f"|effect_missing_{override_band}_target"
-        elif bid_effect.get("reason") and bid_effect.get("status") in {"waste_watch", "disable_watch", "effective", "neutral"}:
+        elif bid_effect.get("reason") and bid_effect.get("status") in {
+            "waste_watch",
+            "disable_watch",
+            "effective",
+            "neutral",
+            "low_sample",
+        }:
             reason += f"|{bid_effect.get('reason')}"
         delta = None if target_bid is None or current_bid is None else target_bid - current_bid
+        effect_lock_active = bool(bid_effect.get("lock_active"))
+        effect_lock_reason = str(bid_effect.get("reason") or "effect_observation_lock")
+        effect_observation_phase = str(bid_effect.get("observation_phase") or "")
+        effect_early_allowed = effect_lock_active and early_adjustment_allowed(
+            current_bid,
+            delta,
+            score_row["grade"],
+            rules,
+            effect_observation_phase,
+        )
         if should_disable_keyword(score_row, rules):
             reason += "|auto_disable_candidate"
-            if daily_bid_action_count(
+            if effect_lock_active:
+                reason += f"|{effect_lock_reason}"
+            elif daily_bid_action_count(
                 db,
                 SEARCH_RULE_NAME,
                 day,
@@ -647,6 +751,12 @@ def keyword_plans_for_context(
             reason += f"|low_volume_{score_row['views']}_views"
         elif abs(delta or 0) < float(rules["keyword_min_delta_to_change"]):
             reason += "|already_near_target"
+        elif effect_lock_active:
+            if effect_early_allowed:
+                decision = "change"
+                reason += f"|{effect_lock_reason}|early_adjustment"
+            else:
+                reason += f"|{effect_lock_reason}"
         elif daily_bid_action_count(
             db,
             SEARCH_RULE_NAME,
@@ -669,16 +779,7 @@ def keyword_plans_for_context(
                 int(rules["keyword_cooldown_seconds"]),
             )
             if recent:
-                early_delta = float(rules["keyword_early_adjustment_min_delta"])
-                early_pct = float(rules["keyword_early_adjustment_min_pct"]) / 100
-                early_allowed = (
-                    current_bid is not None
-                    and delta is not None
-                    and abs(delta) >= early_delta
-                    and abs(delta) / max(current_bid, 1) >= early_pct
-                    and ((score_row["grade"] in {"A", "B"} and delta > 0) or (score_row["grade"] in {"D", "E"} and delta < 0))
-                )
-                if early_allowed:
+                if early_adjustment_allowed(current_bid, delta, score_row["grade"], rules):
                     decision = "change"
                     reason += "|early_adjustment"
                 else:
@@ -778,6 +879,10 @@ __all__ = [
     "grade_target",
     "should_disable_keyword",
     "score_bid_effect",
+    "observation_thresholds",
+    "observation_phase",
+    "early_adjustment_allowed",
+    "effect_has_strong_signal",
     "assess_bid_effect",
     "keyword_plans_for_context",
     "log_keyword_plans",
