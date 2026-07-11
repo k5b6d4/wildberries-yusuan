@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 from zoneinfo import ZoneInfo
 
+from wb.core.api_request_context import api_request_context
 from wb.core.config_schema import load_validated_config
 from wb.core.process_lock import SingleInstanceLock
 from wb.core.runtime import write_heartbeat
@@ -45,7 +46,8 @@ def main() -> None:
                 message = f"config_reload_failed_using_previous_config: {exc}"
                 log_system_event(db, now.isoformat(timespec="seconds"), "error", message)
                 print(message)
-            run_budget_check_once(config, token, root, db)
+            with api_request_context("budget"):
+                run_budget_check_once(config, token, root, db)
         except Exception as exc:
             now = datetime.now(timezone)
             message = f"check_once_failed: {exc}"

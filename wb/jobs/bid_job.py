@@ -8,9 +8,11 @@ import time
 from zoneinfo import ZoneInfo
 
 from wb.bids.bid_models import bid_rules
+from wb.core.api_request_context import api_request_context
 from wb.core.config_schema import load_validated_config
 from wb.core.process_lock import SingleInstanceLock
 from wb.core.runtime import write_heartbeat
+from wb.core.runtime_coordination import bid_initial_phase_delay_seconds
 from wb.core.security import load_dotenv
 from wb.core.wb_api_client import ApiError
 from wb.services.bid_service import run_bid_check_once
@@ -68,6 +70,13 @@ def main() -> None:
     lock = SingleInstanceLock(root / "logs" / "bid_monitor.lock")
     lock.acquire()
 
+    initial_delay = bid_initial_phase_delay_seconds()
+    if initial_delay:
+        timezone = ZoneInfo(config.get("timezone", "Europe/Moscow"))
+        write_heartbeat(root, datetime.now(timezone), BID_HEARTBEAT_FILE)
+        print(f"dispatcher read coordination: delaying first bid run by {initial_delay}s")
+        time.sleep(initial_delay)
+
     while True:
         try:
             config = load_validated_config(config_path)
@@ -76,16 +85,17 @@ def main() -> None:
         timezone = ZoneInfo(config.get("timezone", "Europe/Moscow"))
         write_heartbeat(root, datetime.now(timezone), BID_HEARTBEAT_FILE)
         try:
-            run_bid_check_once(
-                config,
-                token,
-                root,
-                db,
-                selected_ids,
-                bool(args.apply),
-                run_search,
-                run_recommendations,
-            )
+            with api_request_context("bid"):
+                run_bid_check_once(
+                    config,
+                    token,
+                    root,
+                    db,
+                    selected_ids,
+                    bool(args.apply),
+                    run_search,
+                    run_recommendations,
+                )
             write_heartbeat(root, datetime.now(timezone), BID_HEARTBEAT_FILE)
         except ApiError as exc:
             write_heartbeat(root, datetime.now(timezone), BID_HEARTBEAT_FILE)
