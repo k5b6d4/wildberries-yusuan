@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 from wb.actions.audit_log import ActionRequest, AuditEvent, record_action_request, record_audit_event
 from wb.api.auth import ApiAuthError, require_local_api_key
+from wb.core.api_request_context import api_request_context
 from wb.core.config_schema import ConfigValidationError, validate_config
 from wb.core.security import load_dotenv
 from wb.services.campaign_service import campaign_name, validate_campaign_exists
@@ -1293,7 +1294,8 @@ def validate_campaign_with_api(campaign_id: int) -> dict:
     token = os.environ.get("WB_API_TOKEN")
     if not token:
         raise ValueError("WB_API_TOKEN 未配置，无法验证计划ID")
-    return validate_campaign_exists(token, campaign_id)
+    with api_request_context("web"):
+        return validate_campaign_exists(token, campaign_id)
 
 
 def today_string() -> str:
