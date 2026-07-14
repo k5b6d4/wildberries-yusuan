@@ -6,7 +6,13 @@ from unittest.mock import patch
 
 from wb.bids.bid_models import CampaignContext, bid_rules
 from wb.bids.recommendation_bid_rules import recommendation_plan_for_context
-from wb.bids.search_keyword_bid_rules import assess_bid_effect, early_adjustment_allowed, grade_target
+from wb.bids.search_keyword_bid_rules import (
+    assess_bid_effect,
+    early_adjustment_allowed,
+    grade_target,
+    keyword_plans_for_context,
+    semantic_mismatch_phrase,
+)
 from wb.storage.bid_sqlite_store import daily_bid_action_count, init_bid_db, log_bid_action, recent_bid_action
 
 
@@ -322,6 +328,71 @@ class BidRuleTests(unittest.TestCase):
                 recent_bid_action(db, "search_keyword_bid_1.0", 37073953, 123, "search", "keyword", now, 7200)
             )
             db.close()
+
+    def test_semantic_mismatch_phrase_matches_configured_phrase(self) -> None:
+        rules = bid_rules({"bid_automation": {"keyword_semantic_mismatch_phrases": ["кусок металла"]}})
+
+        self.assertEqual(semantic_mismatch_phrase("Купить кусок металла", rules), "кусок металла")
+        self.assertIsNone(semantic_mismatch_phrase("металлический держатель", rules))
+
+    def test_semantic_mismatch_keyword_is_disabled_without_score_sample_gate(self) -> None:
+        now = datetime(2026, 7, 3, 12, tzinfo=timezone.utc)
+        ctx = CampaignContext(
+            campaign_id=37073953,
+            configured_name="search",
+            api_name="search",
+            advert={"timestamps": {"created": "2026-06-30T00:00:00+00:00"}},
+            nm_id=123,
+            status=9,
+            search_bid=800,
+            recommendation_bid=500,
+        )
+        stats = {
+            "кусок металла": {
+                "views": 80,
+                "clicks": 30,
+                "atbs": 8,
+                "orders": 3,
+                "shks": 3,
+                "spend": 400,
+            }
+        }
+
+        with TemporaryDirectory() as tmp:
+            db = init_bid_db(Path(tmp))
+            with (
+                patch("wb.bids.search_keyword_bid_rules.get_normquery_list", return_value=({"кусок металла"}, set())),
+                patch("wb.bids.search_keyword_bid_rules.get_keyword_bids", return_value={"кусок металла": {"bid": 900}}),
+                patch(
+                    "wb.bids.search_keyword_bid_rules.get_bid_recommendations",
+                    return_value={
+                        "base": {},
+                        "norm_queries": {
+                            "кусок металла": {
+                                "reachMin": {"bidKopecks": 35000},
+                                "reachMedium": {"bidKopecks": 70000},
+                                "reachMax": {"bidKopecks": 120000},
+                            }
+                        },
+                    },
+                ),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_stats", return_value=stats),
+            ):
+                plans = keyword_plans_for_context(
+                    "token",
+                    ctx,
+                    bid_rules({"bid_automation": {"keyword_semantic_mismatch_phrases": ["кусок металла"]}}),
+                    db,
+                    now,
+                    "2026-07-03",
+                )
+            db.close()
+
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].decision, "disable")
+        self.assertIsNone(plans[0].target_bid)
+        self.assertIn("semantic_mismatch_force_disable:кусок металла", plans[0].reason)
+        self.assertEqual(plans[0].stats["semantic_mismatch_phrase"], "кусок металла")
 
     def test_initial_observation_phase_requires_extreme_early_adjustment(self) -> None:
         rules = bid_rules({})

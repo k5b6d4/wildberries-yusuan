@@ -48,6 +48,8 @@ DEFAULT_RULES = {
     "keyword_disable_enabled": True,
     "keyword_disable_min_views": 300,
     "keyword_disable_min_clicks": 20,
+    "keyword_semantic_mismatch_disable_enabled": True,
+    "keyword_semantic_mismatch_phrases": [],
     "recommendation_step": 30,
     "recommendation_max_step": 60,
     "recommendation_min_bid": 50,

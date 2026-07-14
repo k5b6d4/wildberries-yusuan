@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 import json
+import re
 import sqlite3
 from typing import Any
 
@@ -317,6 +318,34 @@ def should_disable_keyword(score_row: dict[str, Any], rules: dict[str, Any]) -> 
         and score_row["recent_atbs"] == 0
         and score_row["recent_orders"] == 0
     )
+
+
+def normalize_keyword_for_match(value: Any) -> str:
+    return " ".join(str(value or "").casefold().split())
+
+
+def phrase_matches_keyword(keyword: str, phrase: str) -> bool:
+    normalized_keyword = normalize_keyword_for_match(keyword)
+    normalized_phrase = normalize_keyword_for_match(phrase)
+    if not normalized_keyword or not normalized_phrase:
+        return False
+    if normalized_keyword == normalized_phrase:
+        return True
+    return re.search(rf"(?<!\w){re.escape(normalized_phrase)}(?!\w)", normalized_keyword) is not None
+
+
+def semantic_mismatch_phrase(keyword: str, rules: dict[str, Any]) -> str | None:
+    if not bool(rules.get("keyword_disable_enabled", False)):
+        return None
+    if not bool(rules.get("keyword_semantic_mismatch_disable_enabled", False)):
+        return None
+    phrases = rules.get("keyword_semantic_mismatch_phrases") or []
+    if not isinstance(phrases, list):
+        return None
+    for phrase in phrases:
+        if isinstance(phrase, str) and phrase_matches_keyword(keyword, phrase):
+            return normalize_keyword_for_match(phrase)
+    return None
 
 
 def row_value(row: Any, key: str, default: Any = None) -> Any:
@@ -714,7 +743,13 @@ def keyword_plans_for_context(
             rules,
             effect_observation_phase,
         )
-        if should_disable_keyword(score_row, rules):
+        mismatch_phrase = semantic_mismatch_phrase(keyword, rules)
+        if mismatch_phrase:
+            decision = "disable"
+            target_bid = None
+            delta = None
+            reason += f"|semantic_mismatch_force_disable:{mismatch_phrase}"
+        elif should_disable_keyword(score_row, rules):
             reason += "|auto_disable_candidate"
             if effect_lock_active:
                 reason += f"|{effect_lock_reason}"
@@ -803,6 +838,7 @@ def keyword_plans_for_context(
             "daypart": meta.get("daypart"),
             "bid_source": bid_source,
             "bid_effect": bid_effect,
+            "semantic_mismatch_phrase": mismatch_phrase,
         }
         plans.append(
             KeywordPlan(
@@ -878,6 +914,7 @@ __all__ = [
     "apply_daypart_band_limit",
     "grade_target",
     "should_disable_keyword",
+    "semantic_mismatch_phrase",
     "score_bid_effect",
     "observation_thresholds",
     "observation_phase",

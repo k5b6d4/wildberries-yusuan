@@ -1,6 +1,6 @@
 # Bid Automation Rules
 
-Last updated: 2026-07-03, Europe/Moscow.
+Last updated: 2026-07-10, Europe/Moscow.
 
 Purpose: local decision rules for WB promotion bid automation. This document contains project-owned strategy. WB official behavior, payment modes, placement definitions, and source-page references stay in `docs/WB_PROMOTION_RULES.md`.
 
@@ -149,6 +149,13 @@ cart adds = 0
 recent 7-day orders = 0
 recent 7-day cart adds = 0
 ```
+
+Semantic mismatch direct disable is a separate manually configured safety rule:
+
+- If `keyword_semantic_mismatch_disable_enabled=true` and an active keyword matches a full phrase in `keyword_semantic_mismatch_phrases`, mark it as `disable` immediately.
+- Use this only for phrases manually confirmed to be completely unrelated to the product intent, for example material-seeking phrases such as `кусок металла` for a towel rack product.
+- Do not put broad-but-possibly-related phrases such as `металлический держатель` into this list; those need a separate broad-term bid cap rule, not direct disable.
+- This rule bypasses score, sample-size, cooldown, and post-change observation gates, but live changes still require `--apply` and still go through the normal `set-minus`, audit, and verification path.
 
 Disable writes use `POST /adv/v0/normquery/set-minus`. The implementation must
 first read `POST /adv/v0/normquery/get-minus`, preserve the existing minus list,

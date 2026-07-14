@@ -136,6 +136,14 @@ def _bid_band(value: Any, field: str) -> None:
     _require(value in {"R50", "R61", "R76"}, f"{field} must be one of R50, R61, R76")
 
 
+def _string_list(value: Any, field: str) -> None:
+    _require(isinstance(value, list), f"{field} must be a list")
+    _require(
+        all(isinstance(item, str) and item.strip() for item in value),
+        f"{field} must contain non-empty strings",
+    )
+
+
 def _check_sensitive_keys(value: Any, path: str = "config") -> None:
     if isinstance(value, dict):
         for key, nested in value.items():
@@ -224,6 +232,16 @@ def validate_bid_automation(bid_automation: dict[str, Any]) -> None:
     _require(isinstance(bid_automation["keyword_disable_enabled"], bool), "bid_automation.keyword_disable_enabled must be boolean")
     _positive_int(bid_automation["keyword_disable_min_views"], "bid_automation.keyword_disable_min_views", allow_zero=True)
     _positive_int(bid_automation["keyword_disable_min_clicks"], "bid_automation.keyword_disable_min_clicks", allow_zero=True)
+    if "keyword_semantic_mismatch_disable_enabled" in bid_automation:
+        _require(
+            isinstance(bid_automation["keyword_semantic_mismatch_disable_enabled"], bool),
+            "bid_automation.keyword_semantic_mismatch_disable_enabled must be boolean",
+        )
+    if "keyword_semantic_mismatch_phrases" in bid_automation:
+        _string_list(
+            bid_automation["keyword_semantic_mismatch_phrases"],
+            "bid_automation.keyword_semantic_mismatch_phrases",
+        )
     _positive_number(bid_automation["recommendation_step"], "bid_automation.recommendation_step", allow_zero=True)
     _positive_number(bid_automation["recommendation_max_step"], "bid_automation.recommendation_max_step", allow_zero=True)
     _positive_int(bid_automation["recommendation_min_bid"], "bid_automation.recommendation_min_bid")
