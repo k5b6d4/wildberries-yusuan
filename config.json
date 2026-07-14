@@ -9,7 +9,7 @@
     "stock_skip_prefixes": [
       "RDYJ"
     ],
-    "spend_share_lt_pct": 27,
+    "spend_share_lt_pct": 25,
     "no_order_spend_plus_topup_lt": 2200,
     "recent_action_cooldown_seconds": 300,
     "campaign_20m_topup_window_seconds": 1200,
