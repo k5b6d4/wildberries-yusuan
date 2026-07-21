@@ -266,6 +266,8 @@ def validate_campaigns(campaigns: list[Any]) -> None:
         _require(isinstance(campaign.get("auto_start_zero_budget"), bool), f"campaigns[{index}].auto_start_zero_budget must be boolean")
         if "enabled" in campaign:
             _require(isinstance(campaign["enabled"], bool), f"campaigns[{index}].enabled must be boolean")
+        if "spend_share_lt_pct" in campaign:
+            _positive_number(campaign["spend_share_lt_pct"], f"campaigns[{index}].spend_share_lt_pct")
 
 
 def validate_config(config: dict[str, Any]) -> dict[str, Any]:

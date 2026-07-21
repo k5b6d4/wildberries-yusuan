@@ -33,6 +33,33 @@ class ConfigSchemaTests(unittest.TestCase):
         with self.assertRaises(ConfigValidationError):
             validate_config(config)
 
+    def test_accepts_campaign_spend_share_override(self) -> None:
+        config = copy.deepcopy(self.config)
+        config["campaigns"] = [
+            {
+                "id": 1,
+                "name": "one",
+                "auto_start_zero_budget": True,
+                "spend_share_lt_pct": 20,
+            }
+        ]
+
+        self.assertIs(validate_config(config), config)
+
+    def test_rejects_invalid_campaign_spend_share_override(self) -> None:
+        config = copy.deepcopy(self.config)
+        config["campaigns"] = [
+            {
+                "id": 1,
+                "name": "one",
+                "auto_start_zero_budget": True,
+                "spend_share_lt_pct": 0,
+            }
+        ]
+
+        with self.assertRaises(ConfigValidationError):
+            validate_config(config)
+
 
 if __name__ == "__main__":
     unittest.main()

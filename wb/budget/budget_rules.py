@@ -16,6 +16,13 @@ def campaign_ids(config: dict[str, Any]) -> list[int]:
     return [int(item["id"]) for item in enabled_campaigns(config)]
 
 
+def effective_campaign_rules(rules: dict[str, Any], campaign: dict[str, Any]) -> dict[str, Any]:
+    effective_rules = dict(rules)
+    if "spend_share_lt_pct" in campaign:
+        effective_rules["spend_share_lt_pct"] = campaign["spend_share_lt_pct"]
+    return effective_rules
+
+
 def stat_spend(stat: dict[str, Any]) -> float:
     return float(stat.get("sum") or 0)
 
@@ -142,7 +149,7 @@ def decide(
 
     if order_sum > 0:
         spend_share = spend / order_sum * 100
-        performance_ok = spend_share < float(rules["spend_share_lt_pct"])
+        performance_ok = spend_share <= float(rules["spend_share_lt_pct"])
         if not performance_ok:
             blockers.append("spend_share_too_high")
     else:
@@ -212,6 +219,7 @@ legacy_model_key_for_campaign = model_key_for_campaign
 __all__ = [
     "enabled_campaigns",
     "campaign_ids",
+    "effective_campaign_rules",
     "stat_spend",
     "campaign_stock_context",
     "model_key_for_campaign",

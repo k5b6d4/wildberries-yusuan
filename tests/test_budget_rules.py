@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 from wb.budget.budget_models import STATUS_ACTIVE, STATUS_PAUSED
-from wb.budget.budget_rules import decide
+from wb.budget.budget_rules import decide, effective_campaign_rules
 from wb.storage.sqlite_store import campaign_topup_attempt_count, daily_topup_usage, init_db, log_action
 
 
@@ -50,6 +50,76 @@ class BudgetRuleTests(unittest.TestCase):
         self.assertTrue(decision.should_topup)
         self.assertFalse(decision.should_start)
         self.assertEqual(decision.reason, "active_budget_low")
+
+    def test_spend_share_threshold_is_inclusive(self) -> None:
+        self.rules["spend_share_lt_pct"] = 24
+        decision = decide(
+            STATUS_ACTIVE,
+            100,
+            30,
+            ["SKU-1"],
+            24,
+            100,
+            self.rules,
+            False,
+            self.usage,
+            False,
+        )
+
+        self.assertTrue(decision.should_topup)
+        self.assertEqual(decision.reason, "active_budget_low")
+
+    def test_spend_share_above_threshold_blocks_topup(self) -> None:
+        self.rules["spend_share_lt_pct"] = 24
+        decision = decide(
+            STATUS_ACTIVE,
+            100,
+            30,
+            ["SKU-1"],
+            24.01,
+            100,
+            self.rules,
+            False,
+            self.usage,
+            False,
+        )
+
+        self.assertFalse(decision.should_topup)
+        self.assertIn("spend_share_too_high", decision.blockers)
+
+    def test_campaign_spend_share_override_is_inclusive(self) -> None:
+        self.rules["spend_share_lt_pct"] = 24
+        campaign_rules = effective_campaign_rules(self.rules, {"spend_share_lt_pct": 20})
+
+        at_threshold = decide(
+            STATUS_ACTIVE,
+            100,
+            30,
+            ["SKU-1"],
+            20,
+            100,
+            campaign_rules,
+            False,
+            self.usage,
+            False,
+        )
+        above_threshold = decide(
+            STATUS_ACTIVE,
+            100,
+            30,
+            ["SKU-1"],
+            20.01,
+            100,
+            campaign_rules,
+            False,
+            self.usage,
+            False,
+        )
+
+        self.assertTrue(at_threshold.should_topup)
+        self.assertFalse(above_threshold.should_topup)
+        self.assertIn("spend_share_too_high", above_threshold.blockers)
+        self.assertEqual(self.rules["spend_share_lt_pct"], 24)
 
     def test_paused_zero_budget_requires_auto_start_flag(self) -> None:
         decision = decide(

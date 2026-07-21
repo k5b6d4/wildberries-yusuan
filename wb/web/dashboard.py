@@ -93,6 +93,13 @@ HTML = r"""<!doctype html>
     .task dd { margin:0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .toolbar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
     .filters { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .history-filters { padding:10px 12px; border-bottom:1px solid var(--line); }
+    .date-field { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:12px; white-space:nowrap; }
+    .history-summary { color:var(--muted); font-size:12px; }
+    .history-totals { display:flex; align-items:stretch; gap:0; overflow:auto; border-bottom:1px solid var(--line); background:var(--surface-soft); }
+    .history-total { display:grid; gap:3px; min-width:132px; padding:9px 12px; border-right:1px solid var(--line); }
+    .history-total span { color:var(--muted); font-size:12px; white-space:nowrap; }
+    .history-total strong { font-size:14px; white-space:nowrap; }
     input, select { height:32px; border:1px solid var(--line-strong); border-radius:6px; background:white; padding:0 9px; min-width:150px; }
     input[type="date"] { min-width:138px; }
     button { height:32px; border:1px solid var(--accent); border-radius:6px; padding:0 10px; background:var(--accent); color:white; cursor:pointer; }
@@ -241,8 +248,6 @@ HTML = r"""<!doctype html>
             <div class="toolbar">
               <div class="filters">
                 <input id="budgetFilter" data-filter-table="campaignRows" placeholder="筛选计划 / SKU / 原因">
-                <input id="historyDate" type="date">
-                <button class="secondary" onclick="loadHistory()">查询历史</button>
               </div>
               <span class="pill warn">配置修改请到配置状态页</span>
             </div>
@@ -260,7 +265,22 @@ HTML = r"""<!doctype html>
             </div>
           </div>
           <div class="band">
-            <div class="band-head"><h3>每日历史快照</h3></div>
+            <div class="band-head"><h3>每日历史快照</h3><span id="historySummary" class="history-summary">-</span></div>
+            <div class="filters history-filters">
+              <label class="date-field">查询日期 <input id="historyStartDate" type="date"></label>
+              <label class="date-field">结束日期（多日） <input id="historyEndDate" type="date"></label>
+              <button type="button" class="secondary" onclick="loadHistory()">查询</button>
+              <button type="button" class="ghost" onclick="setHistoryRange(1)">今天</button>
+              <button type="button" class="ghost" onclick="setHistoryRange(7)">近 7 天</button>
+            </div>
+            <div class="history-totals" aria-label="历史查询汇总">
+              <div class="history-total"><span>快照数</span><strong id="historySnapshotCount">-</strong></div>
+              <div class="history-total"><span>计划数</span><strong id="historyCampaignCount">-</strong></div>
+              <div class="history-total"><span>广告费用合计</span><strong id="historySpendTotal">-</strong></div>
+              <div class="history-total"><span>订单金额合计</span><strong id="historyOrderTotal">-</strong></div>
+              <div class="history-total"><span>订单数合计</span><strong id="historyOrdersTotal">-</strong></div>
+              <div class="history-total"><span>付费占比</span><strong id="historySpendShare">-</strong></div>
+            </div>
             <div class="table-wrap">
               <table><thead><tr><th>日期</th><th>ID</th><th>计划</th><th>SKU</th><th>库存</th><th>预算</th><th>费用</th><th>订单金额</th><th>订单</th><th>占比</th><th>判断</th><th>原因</th></tr></thead><tbody id="historyRows"></tbody></table>
             </div>
@@ -803,14 +823,70 @@ async function loadActions() {
 }
 
 async function loadHistory() {
-  const date = document.getElementById('historyDate').value;
-  const data = await api('/api/history' + (date ? `?date=${date}` : ''));
-  if (!data.rows.length) return renderEmpty('historyRows', 12);
-  document.getElementById('historyRows').innerHTML = data.rows.map(r => rowHtml([
-    {value:r.date}, {value:r.campaign_id}, {value:r.configured_name, wrap:true}, {value:r.skus},
-    {value:stockText(r)}, {value:r.budget_total}, {value:r.spend}, {value:r.order_sum},
-    {value:r.orders}, {value:r.spend_share_pct}, {value:decisionText(r.decision)}, {value:reasonText(r.blockers), wrap:true}
-  ])).join('');
+  const start = document.getElementById('historyStartDate').value;
+  const end = document.getElementById('historyEndDate').value;
+  if (!start) {
+    renderHistoryTotals([]);
+    setText('historySummary', '请选择查询日期');
+    return renderEmpty('historyRows', 12, '请选择查询日期');
+  }
+  const queryEnd = end || start;
+  if (start > queryEnd) {
+    renderHistoryTotals([]);
+    setText('historySummary', '结束日期不能早于开始日期');
+    return renderEmpty('historyRows', 12, '结束日期不能早于开始日期');
+  }
+  setText('historySummary', '正在查询...');
+  try {
+    const params = end ? new URLSearchParams({start, end: queryEnd}) : new URLSearchParams({date:start});
+    const data = await api(`/api/history?${params.toString()}`);
+    const rows = data.rows || [];
+    renderHistoryTotals(rows);
+    setText('historySummary', start === queryEnd ? `${start} 当天 · ${rows.length} 条` : `${start} 至 ${queryEnd} · ${rows.length} 条`);
+    if (!rows.length) return renderEmpty('historyRows', 12, '该日期范围暂无历史快照');
+    document.getElementById('historyRows').innerHTML = rows.map(r => rowHtml([
+      {value:r.date}, {value:r.campaign_id}, {value:r.configured_name, wrap:true}, {value:r.skus},
+      {value:stockText(r)}, {value:r.budget_total}, {value:r.spend}, {value:r.order_sum},
+      {value:r.orders}, {value:r.spend_share_pct}, {value:decisionText(r.decision)}, {value:reasonText(r.blockers), wrap:true}
+    ])).join('');
+  } catch (err) {
+    renderHistoryTotals([]);
+    setText('historySummary', `查询失败：${err.message}`);
+    renderEmpty('historyRows', 12, `查询失败：${err.message}`);
+  }
+}
+
+function historyNumberTotal(rows, field) {
+  return rows.reduce((total, row) => total + (hasNumericValue(row[field]) ? Number(row[field]) : 0), 0);
+}
+
+function renderHistoryTotals(rows) {
+  const spend = historyNumberTotal(rows, 'spend');
+  const orderSum = historyNumberTotal(rows, 'order_sum');
+  setText('historySnapshotCount', rows.length);
+  setText('historyCampaignCount', new Set(rows.map(row => String(row.campaign_id))).size);
+  setText('historySpendTotal', rub(spend));
+  setText('historyOrderTotal', rub(orderSum));
+  setText('historyOrdersTotal', historyNumberTotal(rows, 'orders'));
+  setText('historySpendShare', orderSum > 0 ? `${(spend / orderSum * 100).toFixed(2)}%` : '-');
+}
+
+function dateBefore(isoDate, days) {
+  const value = new Date(`${isoDate}T12:00:00`);
+  value.setDate(value.getDate() - days);
+  return value.toISOString().slice(0, 10);
+}
+
+function setHistoryRange(days) {
+  const end = todayKey();
+  document.getElementById('historyStartDate').value = dateBefore(end, days - 1);
+  document.getElementById('historyEndDate').value = days > 1 ? end : '';
+  return loadHistory();
+}
+
+function selectHistoryDate() {
+  document.getElementById('historyEndDate').value = '';
+  return loadHistory();
 }
 
 async function loadBids() {
@@ -1147,7 +1223,9 @@ async function loadAll() {
 
 document.querySelectorAll('.nav button').forEach(button => button.addEventListener('click', () => switchView(button.dataset.view)));
 document.querySelectorAll('[data-filter-table]').forEach(input => input.addEventListener('input', () => filterTable(input.dataset.filterTable, input.value)));
-document.getElementById('historyDate').valueAsDate = new Date();
+document.getElementById('historyStartDate').valueAsDate = new Date();
+document.getElementById('historyStartDate').addEventListener('change', selectHistoryDate);
+document.getElementById('historyEndDate').addEventListener('change', loadHistory);
 renderBidCampaignHeader();
 renderBidHeader();
 loadAll().catch(err => console.error(err));
@@ -1195,6 +1273,34 @@ def parse_limit(query: str, default: int, maximum: int) -> int:
     if value <= 0:
         raise ValueError("limit must be positive")
     return min(value, maximum)
+
+
+def parse_history_date_range(query: str) -> tuple[str, str]:
+    params = parse_qs(query)
+    legacy_day = params.get("date", [None])[0]
+    start = params.get("start", [None])[0]
+    end = params.get("end", [None])[0]
+    if legacy_day and (start or end):
+        raise ValueError("date cannot be combined with start or end")
+    if legacy_day:
+        start = legacy_day
+        end = legacy_day
+    elif start or end:
+        start = start or end
+        end = end or start
+    else:
+        start = today_string()
+        end = start
+    try:
+        start_date = datetime.strptime(str(start), "%Y-%m-%d").date()
+        end_date = datetime.strptime(str(end), "%Y-%m-%d").date()
+    except (TypeError, ValueError) as exc:
+        raise ValueError("history dates must use YYYY-MM-DD") from exc
+    if end_date < start_date:
+        raise ValueError("history end date cannot be earlier than start date")
+    if (end_date - start_date).days > 365:
+        raise ValueError("history date range cannot exceed 366 days")
+    return start_date.isoformat(), end_date.isoformat()
 
 
 def header_matches_host(handler: BaseHTTPRequestHandler, value: str | None) -> bool:
@@ -1621,26 +1727,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_json({"ok": True, "rows": rows_to_dicts(rows)})
 
     def handle_history(self, query: str) -> None:
-        params = parse_qs(query)
-        day = params.get("date", [today_string()])[0]
+        start, end = parse_history_date_range(query)
         if not DB_PATH.exists():
-            self.send_json({"ok": True, "rows": []})
+            self.send_json({"ok": True, "start": start, "end": end, "rows": []})
             return
         with db_connect() as db:
             if not table_exists(db, "daily_campaign_history"):
-                self.send_json({"ok": True, "rows": []})
+                self.send_json({"ok": True, "start": start, "end": end, "rows": []})
                 return
             rows = db.execute(
                 """
                 SELECT date, campaign_id, configured_name, skus, quantity, quantity_full, budget_total, spend,
                        order_sum, orders, spend_share_pct, decision, blockers
                 FROM daily_campaign_history
-                WHERE date = ?
-                ORDER BY campaign_id DESC
+                WHERE date BETWEEN ? AND ?
+                ORDER BY date DESC, campaign_id DESC
                 """,
-                (day,),
+                (start, end),
             ).fetchall()
-        self.send_json({"ok": True, "rows": rows_to_dicts(rows)})
+        self.send_json({"ok": True, "start": start, "end": end, "rows": rows_to_dicts(rows)})
 
     def handle_bids(self, query: str) -> None:
         limit = parse_limit(query, 300, 1000)

@@ -11,20 +11,38 @@ from typing import Any
 import urllib.parse
 from zoneinfo import ZoneInfo
 
+from wb.core.api_write_intent import WriteVerificationRequired, make_write_intent
 from wb.budget.budget_models import STATUS_ACTIVE
 from wb.core.runtime import write_heartbeat
 from wb.core.wb_api_client import ADVERT_API, get_adverts, get_budget, request_json
 
 
-def start_campaign(token: str, campaign_id: int) -> None:
+def start_campaign(token: str, campaign_id: int, execution_key: str = "") -> dict[str, Any] | None:
     qs = urllib.parse.urlencode({"id": campaign_id})
-    request_json("GET", f"{ADVERT_API}/adv/v0/start?{qs}", token)
+    intent = make_write_intent(
+        "campaign_start",
+        execution_key=execution_key or f"{campaign_id}:{datetime.now().isoformat(timespec='seconds')}",
+        campaign_id=campaign_id,
+    )
+    try:
+        return request_json("GET", f"{ADVERT_API}/adv/v0/start?{qs}", token, write_intent=intent)
+    except WriteVerificationRequired as exc:
+        return {"_dispatcher_ambiguous_request_id": exc.request_id}
 
 
-def topup_campaign(token: str, campaign_id: int, amount: int) -> dict[str, Any]:
+def topup_campaign(token: str, campaign_id: int, amount: int, execution_key: str = "") -> dict[str, Any]:
     qs = urllib.parse.urlencode({"id": campaign_id})
     body = {"sum": amount, "type": 1, "return": True}
-    return request_json("POST", f"{ADVERT_API}/adv/v1/budget/deposit?{qs}", token, body)
+    intent = make_write_intent(
+        "budget_topup",
+        execution_key=execution_key or f"{campaign_id}:{amount}:{datetime.now().isoformat(timespec='seconds')}",
+        campaign_id=campaign_id,
+        target_value=str(amount),
+    )
+    try:
+        return request_json("POST", f"{ADVERT_API}/adv/v1/budget/deposit?{qs}", token, body, write_intent=intent)
+    except WriteVerificationRequired as exc:
+        return {"_dispatcher_ambiguous_request_id": exc.request_id}
 
 
 def wait_for_budget_increase(

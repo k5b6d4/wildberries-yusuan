@@ -1,7 +1,9 @@
 param(
     [int]$RestartDelaySeconds = 10,
     [int]$MaxRestartDelaySeconds = 300,
-    [int]$HeartbeatTimeoutSeconds = 1200
+    [int]$HeartbeatTimeoutSeconds = 1200,
+    [switch]$UseDispatcher,
+    [string]$DispatcherAddress = "127.0.0.1:8879"
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,6 +12,17 @@ $Script = Join-Path $Root "wb_ad_budget_monitor.py"
 $Logs = Join-Path $Root "logs"
 $SupervisorLog = Join-Path $Logs "monitor_supervisor.log"
 $Heartbeat = Join-Path $Logs "monitor.heartbeat"
+
+if ($UseDispatcher) {
+    $env:WB_API_DISPATCHER_READS = "1"
+    $env:WB_API_DISPATCHER_WRITES = "1"
+    $env:WB_API_DISPATCHER_ADDRESS = $DispatcherAddress
+}
+else {
+    Remove-Item Env:WB_API_DISPATCHER_READS -ErrorAction SilentlyContinue
+    Remove-Item Env:WB_API_DISPATCHER_WRITES -ErrorAction SilentlyContinue
+    Remove-Item Env:WB_API_DISPATCHER_ADDRESS -ErrorAction SilentlyContinue
+}
 
 if (!(Test-Path -LiteralPath $Logs)) {
     New-Item -ItemType Directory -Path $Logs | Out-Null
@@ -27,7 +40,7 @@ if (!(Test-Path -LiteralPath $Script)) {
 }
 
 $delay = $RestartDelaySeconds
-Write-SupervisorLog "Supervisor started. root=$Root restart_delay=${RestartDelaySeconds}s heartbeat_timeout=${HeartbeatTimeoutSeconds}s"
+Write-SupervisorLog "Supervisor started. root=$Root restart_delay=${RestartDelaySeconds}s heartbeat_timeout=${HeartbeatTimeoutSeconds}s dispatcher=$UseDispatcher"
 
 while ($true) {
     $startedAt = Get-Date

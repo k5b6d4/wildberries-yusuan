@@ -24,10 +24,11 @@ from wb.budget.budget_rules import (
     campaign_stock_context,
     decide,
     duplicate_model_policy,
+    effective_campaign_rules,
     enabled_campaigns,
 )
 from wb.core.runtime import write_heartbeat
-from wb.core.wb_api_client import get_adverts, get_budget, get_stats, get_stock_by_nm
+from wb.core.wb_api_client import get_adverts, get_budget, get_stats, get_stock_by_nm, resolve_write_verification
 from wb.storage.sqlite_store import (
     campaign_topup_attempt_count,
     daily_topup_usage,
@@ -629,7 +630,7 @@ def stock_and_performance_ok(
     if not stock_ok:
         return False
     if order_sum > 0:
-        return spend / order_sum * 100 < float(rules["spend_share_lt_pct"])
+        return spend / order_sum * 100 <= float(rules["spend_share_lt_pct"])
     return spend + int(rules["topup_amount"]) < float(rules["no_order_spend_plus_topup_lt"])
 
 
@@ -691,7 +692,12 @@ def request_start_and_verify(
         return
 
     try:
-        start_campaign(token, campaign_id)
+        start_result = start_campaign(
+            token,
+            campaign_id,
+            execution_key=f"{today}:{campaign_id}:{reason}:{datetime.now(timezone).isoformat(timespec='seconds')}",
+        )
+        ambiguous_request_id = str((start_result or {}).get("_dispatcher_ambiguous_request_id") or "")
         log_action(db, actions_log, {
             "action_date": today,
             "checked_at": datetime.now(timezone).isoformat(timespec="seconds"),
@@ -705,6 +711,8 @@ def request_start_and_verify(
         })
         print(f"{campaign_id}: start requested")
         start_requested_at = time.monotonic()
+        verification_succeeded = False
+        verification_summary: dict[str, Any] = {}
         for delay in rules.get("start_verify_delays_seconds", []):
             elapsed = time.monotonic() - start_requested_at
             sleep_seconds = max(0, int(delay) - elapsed)
@@ -736,7 +744,11 @@ def request_start_and_verify(
                     ensure_ascii=False,
                 ),
             })
+            verification_succeeded = verification_succeeded or verify_success
+            verification_summary = {"status": verify_status, "budget_total": verify_total}
             write_heartbeat(root, datetime.now(timezone))
+        if ambiguous_request_id:
+            resolve_write_verification(ambiguous_request_id, verification_succeeded, verification_summary)
     except Exception as exc:
         log_action(db, actions_log, {
             "action_date": today,
@@ -832,6 +844,7 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
     for item in campaign_items:
         campaign_id = int(item["id"])
         configured_name = item["name"]
+        campaign_rules = effective_campaign_rules(rules, item)
         checked_at = now.isoformat(timespec="seconds")
         try:
             advert = adverts[campaign_id]
@@ -884,12 +897,12 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                     skus,
                     spend,
                     order_sum,
-                    rules,
+                    campaign_rules,
                     recent_action,
                     usage,
                     auto_start_zero_budget,
                 )
-                if should_recheck_stats(decision, status, budget_total, rules, auto_start_zero_budget):
+                if should_recheck_stats(decision, status, budget_total, campaign_rules, auto_start_zero_budget):
                     try:
                         sleep_with_heartbeat(
                             root,
@@ -913,7 +926,7 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                             skus,
                             fresh_spend,
                             fresh_order_sum,
-                            rules,
+                            campaign_rules,
                             recent_action,
                             usage,
                             auto_start_zero_budget,
@@ -942,7 +955,7 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                     skus,
                     spend,
                     order_sum,
-                    rules,
+                    campaign_rules,
                     auto_start_zero_budget,
                     now,
                 ):
@@ -1082,7 +1095,12 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                 "action_topup",
                 0,
                 {"campaign_id": campaign_id, "amount": int(rules["topup_amount"])},
-                lambda: topup_campaign(token, campaign_id, int(rules["topup_amount"])),
+                lambda: topup_campaign(
+                    token,
+                    campaign_id,
+                    int(rules["topup_amount"]),
+                    execution_key=f"{today}:{campaign_id}:{fresh_total}:{checked_at}",
+                ),
             )
             topup_ok, after_topup_total = wait_for_budget_increase(
                 token,
@@ -1101,6 +1119,13 @@ def run_budget_check_once(config: dict[str, Any], token: str, root: Path, db: sq
                 },
                 ensure_ascii=False,
             )
+            ambiguous_request_id = str((topup_result or {}).get("_dispatcher_ambiguous_request_id") or "")
+            if ambiguous_request_id:
+                resolve_write_verification(
+                    ambiguous_request_id,
+                    topup_ok,
+                    {"before_budget_total": fresh_total, "after_budget_total": after_topup_total},
+                )
             if not topup_ok:
                 log_action(db, actions_log, {**action_base, "success": "false", "message": topup_message})
                 print(f"{campaign_id}: topup validation failed")
