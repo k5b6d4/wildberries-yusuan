@@ -10,7 +10,7 @@ from wb.core.wb_api_client import ADVERT_API, request_json
 
 def get_adverts(token: str, ids: list[int]) -> dict[int, dict[str, Any]]:
     qs = urllib.parse.urlencode({"ids": ",".join(map(str, ids))})
-    payload = request_json("GET", f"{ADVERT_API}/api/advert/v2/adverts?{qs}", token)
+    payload = request_json("GET", f"{ADVERT_API}/api/advert/v2/adverts?{qs}", token, read_only=True)
     adverts = payload.get("adverts", []) if isinstance(payload, dict) else payload
     return {int(item["id"]): item for item in adverts or []}
 
@@ -56,6 +56,7 @@ def get_normquery_list(token: str, campaign_id: int, nm_id: int) -> tuple[set[st
         f"{ADVERT_API}/adv/v0/normquery/list",
         token,
         {"items": [{"advertId": campaign_id, "nmId": nm_id}]},
+        read_only=True,
     )
     item = (payload.get("items") or [{}])[0] if isinstance(payload, dict) else {}
     norm_queries = item.get("normQueries") or {}
@@ -68,6 +69,7 @@ def get_keyword_bids(token: str, campaign_id: int, nm_id: int) -> dict[str, dict
         f"{ADVERT_API}/adv/v0/normquery/get-bids",
         token,
         {"items": [{"advert_id": campaign_id, "nm_id": nm_id}]},
+        read_only=True,
     )
     return {item.get("norm_query"): item for item in (payload.get("bids") or []) if item.get("norm_query")}
 
@@ -78,6 +80,7 @@ def get_keyword_minus(token: str, campaign_id: int, nm_id: int) -> set[str]:
         f"{ADVERT_API}/adv/v0/normquery/get-minus",
         token,
         {"items": [{"advert_id": campaign_id, "nm_id": nm_id}]},
+        read_only=True,
     )
     items = (payload.get("items") or []) if isinstance(payload, dict) else []
     if not items:
@@ -87,7 +90,12 @@ def get_keyword_minus(token: str, campaign_id: int, nm_id: int) -> set[str]:
 
 def get_bid_recommendations(token: str, campaign_id: int, nm_id: int) -> dict[str, Any]:
     qs = urllib.parse.urlencode({"advertId": campaign_id, "nmId": nm_id})
-    payload = request_json("GET", f"{ADVERT_API}/api/advert/v0/bids/recommendations?{qs}", token)
+    payload = request_json(
+        "GET",
+        f"{ADVERT_API}/api/advert/v0/bids/recommendations?{qs}",
+        token,
+        read_only=True,
+    )
     base = payload.get("base") or {}
     norm_queries = {
         item.get("normQuery"): item
@@ -114,6 +122,7 @@ def collect_keyword_stats(
             "to": end.strftime("%Y-%m-%d"),
             "items": [{"advertId": campaign_id, "nmId": nm_id}],
         },
+        read_only=True,
     )
     result = {
         keyword: {"views": 0, "clicks": 0, "atbs": 0, "orders": 0, "shks": 0, "spend": 0.0}
@@ -135,20 +144,7 @@ def collect_keyword_stats(
     return result
 
 
-def campaign_stats_summary(token: str, campaign_id: int, start: datetime, end: datetime) -> dict[str, Any]:
-    qs = urllib.parse.urlencode({
-        "ids": str(campaign_id),
-        "beginDate": start.strftime("%Y-%m-%d"),
-        "endDate": end.strftime("%Y-%m-%d"),
-    })
-    payload = request_json("GET", f"{ADVERT_API}/adv/v3/fullstats?{qs}", token)
-    if isinstance(payload, list):
-        item = payload[0] if payload else {}
-    elif isinstance(payload, dict):
-        adverts = payload.get("adverts") or payload.get("data") or []
-        item = adverts[0] if adverts else payload
-    else:
-        item = {}
+def _campaign_stats_metrics(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "views": int(item.get("views") or 0),
         "clicks": int(item.get("clicks") or 0),
@@ -160,6 +156,110 @@ def campaign_stats_summary(token: str, campaign_id: int, start: datetime, end: d
     }
 
 
+def campaign_stats_summaries(
+    token: str,
+    campaign_ids: list[int] | set[int],
+    start: datetime,
+    end: datetime,
+) -> dict[int, dict[str, Any]]:
+    """Fetch one fullstats window once and return a stable per-campaign view.
+
+    This changes only transport aggregation: each campaign retains the exact
+    metrics and fallback-zero shape previously returned by
+    :func:`campaign_stats_summary`.
+    """
+
+    ids = sorted({int(campaign_id) for campaign_id in campaign_ids})
+    if not ids:
+        return {}
+    qs = urllib.parse.urlencode({
+        "ids": ",".join(map(str, ids)),
+        "beginDate": start.strftime("%Y-%m-%d"),
+        "endDate": end.strftime("%Y-%m-%d"),
+    })
+    payload = request_json("GET", f"{ADVERT_API}/adv/v3/fullstats?{qs}", token, read_only=True)
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        nested_items = payload.get("adverts") or payload.get("data")
+        items = nested_items if isinstance(nested_items, list) else [payload]
+    else:
+        items = []
+    result = {campaign_id: _campaign_stats_metrics({}) for campaign_id in ids}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        campaign_id = item.get("advertId") or item.get("id")
+        try:
+            campaign_id = int(campaign_id)
+        except (TypeError, ValueError):
+            continue
+        if campaign_id in result:
+            result[campaign_id] = _campaign_stats_metrics(item)
+    return result
+
+
+def collect_keyword_rank_history(
+    token: str,
+    campaign_id: int,
+    nm_id: int,
+    start: datetime,
+    end: datetime,
+) -> list[dict[str, Any]]:
+    """Return daily keyword average-position rows from WB promotion statistics."""
+
+    payload = request_json(
+        "POST",
+        f"{ADVERT_API}/adv/v1/normquery/stats",
+        token,
+        {
+            "from": start.strftime("%Y-%m-%d"),
+            "to": end.strftime("%Y-%m-%d"),
+            "items": [{"advertId": campaign_id, "nmId": nm_id}],
+        },
+        read_only=True,
+    )
+    daily_stats = ((payload.get("items") or [{}])[0].get("dailyStats") or []) if isinstance(payload, dict) else []
+    result: list[dict[str, Any]] = []
+    for row in daily_stats:
+        if not isinstance(row, dict):
+            continue
+        stat = row.get("stat") or {}
+        if not isinstance(stat, dict):
+            continue
+        stat_date = str(row.get("date") or "").strip()
+        norm_query = str(stat.get("normQuery") or "").strip()
+        try:
+            avg_position = float(stat.get("avgPos"))
+        except (TypeError, ValueError):
+            continue
+        if not stat_date or not norm_query:
+            continue
+        result.append(
+            {
+                "stat_date": stat_date,
+                "norm_query": norm_query,
+                "avg_position": avg_position,
+                "views": int(stat.get("views") or 0),
+                "clicks": int(stat.get("clicks") or 0),
+                "atbs": int(stat.get("atbs") or 0),
+                "orders": int(stat.get("orders") or 0),
+                "shks": int(stat.get("shks") or 0),
+                "spend": float(stat.get("spend") or 0),
+            }
+        )
+    return result
+
+
+def campaign_stats_summary(token: str, campaign_id: int, start: datetime, end: datetime) -> dict[str, Any]:
+    """Compatibility wrapper retaining the one-campaign API contract."""
+
+    return campaign_stats_summaries(token, [campaign_id], start, end).get(
+        int(campaign_id),
+        _campaign_stats_metrics({}),
+    )
+
+
 __all__ = [
     "get_adverts",
     "campaign_contexts",
@@ -168,5 +268,7 @@ __all__ = [
     "get_keyword_minus",
     "get_bid_recommendations",
     "collect_keyword_stats",
+    "collect_keyword_rank_history",
+    "campaign_stats_summaries",
     "campaign_stats_summary",
 ]

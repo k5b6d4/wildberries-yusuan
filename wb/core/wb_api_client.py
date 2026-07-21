@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import socket
+import ssl
 import time
 from typing import Any
 import urllib.error
@@ -25,11 +27,15 @@ class ApiError(RuntimeError):
         status_code: int | None = None,
         retry_after_seconds: float | None = None,
         wb_request_id: str = "",
+        transport_error: bool = False,
+        transport_error_kind: str = "",
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retry_after_seconds = retry_after_seconds
         self.wb_request_id = wb_request_id
+        self.transport_error = transport_error
+        self.transport_error_kind = transport_error_kind
 
 
 def _wb_request_id(raw: str) -> str:
@@ -49,6 +55,19 @@ def _retry_after_seconds(value: str | None) -> float | None:
     except ValueError:
         return None
     return parsed if parsed >= 0 else None
+
+
+def _transport_error_kind(exc: Exception) -> str:
+    """Classify a safe-to-retry transport failure without retaining raw text."""
+
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLError):
+        return "ssl"
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(reason, ConnectionResetError):
+        return "connection_reset"
+    return "network"
 
 
 def _dispatcher_reads_enabled() -> bool:
@@ -146,6 +165,8 @@ def _direct_request_json(
     body: dict[str, Any] | None = None,
     tries: int = 4,
 ) -> Any:
+    if tries < 1:
+        raise ValueError("tries must be positive")
     data = None
     headers = {
         "Authorization": token,
@@ -156,7 +177,6 @@ def _direct_request_json(
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
-    last_error: Exception | None = None
     for attempt in range(tries):
         try:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -179,11 +199,16 @@ def _direct_request_json(
                 retry_after_seconds=_retry_after_seconds(exc.headers.get("Retry-After")),
                 wb_request_id=_wb_request_id(raw),
             ) from exc
-        except Exception as exc:
-            last_error = exc
-            time.sleep(2 + attempt)
-
-    raise ApiError(str(last_error))
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, ssl.SSLError, OSError) as exc:
+            if attempt < tries - 1:
+                time.sleep(2 + attempt)
+                continue
+            kind = _transport_error_kind(exc)
+            raise ApiError(
+                f"transport error: {kind}",
+                transport_error=True,
+                transport_error_kind=kind,
+            ) from exc
 
 
 def get_adverts(token: str, ids: list[int]) -> dict[int, dict[str, Any]]:

@@ -10,8 +10,10 @@ from wb.bids.search_keyword_bid_rules import (
     assess_bid_effect,
     early_adjustment_allowed,
     grade_target,
+    keyword_disable_signal,
     keyword_plans_for_context,
     semantic_mismatch_phrase,
+    zero_order_bid_cap_signal,
 )
 from wb.storage.bid_sqlite_store import daily_bid_action_count, init_bid_db, log_bid_action, recent_bid_action
 
@@ -377,6 +379,7 @@ class BidRuleTests(unittest.TestCase):
                     },
                 ),
                 patch("wb.bids.search_keyword_bid_rules.collect_keyword_stats", return_value=stats),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_rank_history", return_value=[]),
             ):
                 plans = keyword_plans_for_context(
                     "token",
@@ -393,6 +396,93 @@ class BidRuleTests(unittest.TestCase):
         self.assertIsNone(plans[0].target_bid)
         self.assertIn("semantic_mismatch_force_disable:кусок металла", plans[0].reason)
         self.assertEqual(plans[0].stats["semantic_mismatch_phrase"], "кусок металла")
+
+    def test_high_spend_e_keyword_disable_signal_uses_30d_waste(self) -> None:
+        rules = bid_rules({})
+        score_row = {
+            "grade": "E",
+            "score": 3.3,
+            "views": 2659,
+            "clicks": 60,
+            "atbs": 2,
+            "orders": 0,
+            "spend": 1524.07,
+            "recent_atbs": 0,
+            "recent_orders": 0,
+            "baselines": {"spend_no_order": {"p75": 124.75, "p90": 219.81}},
+        }
+
+        signal = keyword_disable_signal(
+            score_row,
+            rules,
+            {"r50": 450, "band": "R50"},
+            {"status": "pending_window", "lock_active": True},
+            {"avg_r50": 506.28, "success_action_count": 75},
+        )
+
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal["reason"], "auto_disable_E_high_spend_no_order")
+        self.assertTrue(signal["bypass_effect_lock"])
+
+    def test_d_keyword_wasted_spend_disable_waits_for_observation_lock(self) -> None:
+        rules = bid_rules({})
+        score_row = {
+            "grade": "D",
+            "score": 30.7,
+            "views": 1306,
+            "clicks": 70,
+            "atbs": 5,
+            "orders": 0,
+            "spend": 620.86,
+            "recent_atbs": 0,
+            "recent_orders": 0,
+            "baselines": {"spend_no_order": {"p75": 124.75, "p90": 219.81}},
+        }
+
+        signal = keyword_disable_signal(
+            score_row,
+            rules,
+            {"r50": 405, "band": "R50"},
+            {"status": "pending_window", "lock_active": True},
+            {"avg_r50": 391.75, "success_action_count": 48},
+        )
+
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal["reason"], "auto_disable_D_wasted_spend_after_observation")
+        self.assertFalse(signal["bypass_effect_lock"])
+
+    def test_zero_order_cart_add_keyword_is_capped_to_r50_instead_of_disabled(self) -> None:
+        rules = bid_rules({})
+        score_row = {
+            "grade": "C",
+            "score": 56.8,
+            "views": 1686,
+            "clicks": 149,
+            "atbs": 18,
+            "orders": 0,
+            "spend": 1044.67,
+            "recent_atbs": 5,
+            "recent_orders": 0,
+            "baselines": {"spend_no_order": {"p75": 124.75, "p90": 219.81}},
+        }
+
+        cap = zero_order_bid_cap_signal(
+            score_row,
+            rules,
+            {"band": "R61", "r50": 605, "r61": 820, "r76": 945},
+            {"avg_r50": 507.55, "success_action_count": 64},
+        )
+        disable = keyword_disable_signal(
+            score_row,
+            rules,
+            {"band": "R61", "r50": 605, "r61": 820, "r76": 945},
+            {},
+            {"avg_r50": 507.55, "success_action_count": 64},
+        )
+
+        self.assertIsNotNone(cap)
+        self.assertEqual(cap["reason"], "zero_order_R50_cap")
+        self.assertIsNone(disable)
 
     def test_initial_observation_phase_requires_extreme_early_adjustment(self) -> None:
         rules = bid_rules({})
@@ -456,6 +546,61 @@ class BidRuleTests(unittest.TestCase):
 
         self.assertEqual(effect["status"], "downshift")
         self.assertEqual(effect["target_band_override"], "R61")
+
+    def test_a_r76_two_cart_adds_protects_full_twenty_four_hour_window(self) -> None:
+        now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
+        action_metrics = {
+            "views": 1000,
+            "clicks": 100,
+            "atbs": 20,
+            "orders": 5,
+            "spend": 1000,
+            "atb_rate": 20,
+            "order_cr": 5,
+            "cpc": 10,
+        }
+        current_metrics = {
+            "views": 1192,
+            "clicks": 121,
+            "atbs": 22,
+            "orders": 5,
+            "spend": 1244.33,
+            "atb_rate": 18.2,
+            "order_cr": 4.1,
+            "cpc": 10.28,
+        }
+        rules = bid_rules({})
+
+        protected = assess_bid_effect(
+            {"id": 15, "checked_at": (now - timedelta(hours=9.73)).isoformat(), "previous_bid": 690, "new_bid": 1275, "message": "{}"},
+            action_metrics,
+            "R76",
+            current_metrics,
+            "A",
+            "R76",
+            1275,
+            1275,
+            rules,
+            now,
+        )
+        expired = assess_bid_effect(
+            {"id": 16, "checked_at": (now - timedelta(hours=24)).isoformat(), "previous_bid": 690, "new_bid": 1275, "message": "{}"},
+            action_metrics,
+            "R76",
+            current_metrics,
+            "A",
+            "R76",
+            1275,
+            1275,
+            rules,
+            now,
+        )
+
+        self.assertEqual(protected["status"], "pending_window")
+        self.assertTrue(protected["lock_active"])
+        self.assertEqual(protected["reason"], "effect_A_R76_cart_conversion_grace_to_24h")
+        self.assertEqual(expired["status"], "downshift")
+        self.assertEqual(expired["target_band_override"], "R61")
 
     def test_post_action_first_six_hours_keeps_observation_lock(self) -> None:
         now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)

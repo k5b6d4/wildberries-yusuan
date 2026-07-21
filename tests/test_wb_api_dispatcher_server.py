@@ -79,6 +79,8 @@ class LocalReadDispatcherTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     def test_concurrent_advert_requests_are_batched_and_split_back_to_callers(self) -> None:
+        self.server.dispatcher.coalesce_window_seconds = 0.3
+
         def batching_transport(method: str, url: str, token: str, body: dict | None) -> dict:
             self.calls.append((method, url, token, body))
             ids = [int(value) for value in parse_qs(urlsplit(url).query)["ids"][0].split(",")]
@@ -150,6 +152,53 @@ class LocalReadDispatcherTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_read_transport_errors_are_deferred_and_retried_in_the_dispatcher(self) -> None:
+        attempts: list[int] = []
+
+        def flaky_transport(*_: object) -> dict[str, bool]:
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise ApiError(
+                    "transport error: ssl",
+                    transport_error=True,
+                    transport_error_kind="ssl",
+                )
+            return {"ok": True}
+
+        store = DispatcherStore(self.root / "transport-retry.db")
+        try:
+            dispatcher = ReadDispatcher(
+                store,
+                self.root,
+                flaky_transport,
+                token_provider=lambda _: "unused",
+                min_interval_seconds=0,
+                max_transport_attempts=3,
+                transport_retry_delays_seconds=(0.01, 0.01),
+            )
+            payload = dispatcher.execute(
+                {
+                    "source": "budget",
+                    "method": "GET",
+                    "url": "https://advert-api.wildberries.ru/adv/v1/budget?id=1",
+                },
+                timeout_seconds=2,
+            )
+
+            self.assertEqual(payload, {"ok": True})
+            self.assertEqual(len(attempts), 3)
+            row = store.connection.execute("SELECT request_id FROM wb_api_dispatch_requests").fetchone()
+            assert row is not None
+            events = store.audit_events(row["request_id"])
+            self.assertEqual(
+                [event.event_type for event in events],
+                ["queued", "leased", "retry_scheduled", "leased", "retry_scheduled", "leased", "succeeded"],
+            )
+            self.assertEqual(events[2].error_summary, "transport_error:ssl")
+            self.assertEqual(events[4].error_summary, "transport_error:ssl")
+        finally:
+            store.close()
+
     def test_p0_write_executes_once_with_idempotency_intent(self) -> None:
         intent = make_write_intent(
             "budget_topup",
@@ -178,7 +227,13 @@ class LocalReadDispatcherTests(unittest.TestCase):
         )
 
     def test_ambiguous_write_is_not_retried_and_accepts_read_back_resolution(self) -> None:
-        self.server.dispatcher.transport = lambda *_: (_ for _ in ()).throw(ApiError("network timeout"))
+        attempts: list[int] = []
+
+        def failed_write(*_: object) -> None:
+            attempts.append(1)
+            raise ApiError("transport error: timeout", transport_error=True, transport_error_kind="timeout")
+
+        self.server.dispatcher.transport = failed_write
         intent = make_write_intent("campaign_start", execution_key="test-attempt-2", campaign_id=1)
 
         with self.assertRaises(WriteVerificationRequired) as raised:
@@ -191,6 +246,7 @@ class LocalReadDispatcherTests(unittest.TestCase):
             )
 
         self.assertEqual(len(self.calls), 0)
+        self.assertEqual(len(attempts), 1)
         request_id = raised.exception.request_id
         self.client.resolve_write_verification(request_id, True, {"status": 9})
         self.assertEqual(self.server.dispatcher.store.request_status(request_id), "succeeded")

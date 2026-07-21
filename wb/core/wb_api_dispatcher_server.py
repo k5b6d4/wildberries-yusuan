@@ -39,6 +39,8 @@ FULLSTATS_ENDPOINT = "/adv/v3/fullstats"
 DEFAULT_FULLSTATS_CACHE_TTL_SECONDS = 180.0
 DEFAULT_FULLSTATS_MIN_INTERVAL_SECONDS = 60.0
 DEFAULT_FULLSTATS_429_COOLDOWN_SECONDS = 60.0
+DEFAULT_MAX_TRANSPORT_ATTEMPTS = 3
+DEFAULT_TRANSPORT_RETRY_DELAYS_SECONDS = (5.0, 15.0)
 
 
 def priority_for_source(source: str) -> RequestPriority:
@@ -235,6 +237,8 @@ class ReadDispatcher:
         token_provider: Callable[[Path], str] = default_token_provider,
         min_interval_seconds: float = 2.0,
         max_attempts: int = 4,
+        max_transport_attempts: int = DEFAULT_MAX_TRANSPORT_ATTEMPTS,
+        transport_retry_delays_seconds: tuple[float, ...] = DEFAULT_TRANSPORT_RETRY_DELAYS_SECONDS,
         coalesce_window_seconds: float = 0.075,
         fullstats_min_interval_seconds: float = DEFAULT_FULLSTATS_MIN_INTERVAL_SECONDS,
         fullstats_429_cooldown_seconds: float = DEFAULT_FULLSTATS_429_COOLDOWN_SECONDS,
@@ -243,6 +247,10 @@ class ReadDispatcher:
             raise ValueError("min_interval_seconds cannot be negative")
         if max_attempts < 1:
             raise ValueError("max_attempts must be positive")
+        if max_transport_attempts < 1:
+            raise ValueError("max_transport_attempts must be positive")
+        if not transport_retry_delays_seconds or any(delay < 0 for delay in transport_retry_delays_seconds):
+            raise ValueError("transport_retry_delays_seconds must contain non-negative delays")
         if coalesce_window_seconds < 0:
             raise ValueError("coalesce_window_seconds cannot be negative")
         if fullstats_min_interval_seconds < 0:
@@ -255,6 +263,8 @@ class ReadDispatcher:
         self.token_provider = token_provider
         self.min_interval_seconds = min_interval_seconds
         self.max_attempts = max_attempts
+        self.max_transport_attempts = max_transport_attempts
+        self.transport_retry_delays_seconds = transport_retry_delays_seconds
         self.coalesce_window_seconds = coalesce_window_seconds
         self.fullstats_min_interval_seconds = fullstats_min_interval_seconds
         self.fullstats_429_cooldown_seconds = fullstats_429_cooldown_seconds
@@ -619,19 +629,28 @@ class ReadDispatcher:
         status_code = getattr(exc, "status_code", None)
         wb_request_id = str(getattr(exc, "wb_request_id", "") or "")
         retry_after = getattr(exc, "retry_after_seconds", None)
-        retryable = status_code in RETRYABLE_STATUS_CODES
-        if retryable and lease.attempt_count < self.max_attempts:
-            base = float(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else min(
-                60.0,
-                5.0 * (2 ** (lease.attempt_count - 1)),
-            )
+        transport_error = bool(getattr(exc, "transport_error", False))
+        status_retryable = status_code in RETRYABLE_STATUS_CODES
+        retryable = (
+            (status_retryable and lease.attempt_count < self.max_attempts)
+            or (transport_error and lease.attempt_count < self.max_transport_attempts)
+        )
+        if retryable:
+            if transport_error:
+                base = self._transport_retry_delay_seconds(lease.attempt_count)
+            else:
+                base = float(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else min(
+                    60.0,
+                    5.0 * (2 ** (lease.attempt_count - 1)),
+                )
             endpoint_cooldown = self._endpoint_cooldown_seconds(
                 lease.request.endpoint,
                 attempt=lease.attempt_count,
                 status_code=status_code,
             )
             base = max(base, endpoint_cooldown)
-            wait_seconds = base + random.uniform(0.0, max(1.0, base * 0.2))
+            jitter_limit = base * 0.2 if transport_error else max(1.0, base * 0.2)
+            wait_seconds = base + random.uniform(0.0, jitter_limit)
             if status_code == 429:
                 with self._store_lock:
                     self.store.open_circuit("default", utc_now() + timedelta(seconds=wait_seconds), "HTTP 429")
@@ -663,11 +682,18 @@ class ReadDispatcher:
             self._pending.pop(lease.request.request_id, None)
             self._pending_by_cache_key.pop(lease.request.cache_key, None)
 
+    def _transport_retry_delay_seconds(self, attempt: int) -> float:
+        index = min(max(0, attempt - 1), len(self.transport_retry_delays_seconds) - 1)
+        return self.transport_retry_delays_seconds[index]
+
 
 def _safe_error_summary(exc: Exception) -> str:
     status_code = getattr(exc, "status_code", None)
     if status_code:
         return f"HTTP {status_code}"
+    if getattr(exc, "transport_error", False):
+        kind = str(getattr(exc, "transport_error_kind", "network") or "network")
+        return f"transport_error:{kind}"
     return f"{type(exc).__name__}: {str(exc)[:300]}"
 
 

@@ -2,10 +2,21 @@
 
 from datetime import datetime, timedelta
 from typing import Any
+import json
 import sqlite3
 from pathlib import Path
 
 from wb.bids.bid_models import RECOMMENDATION_RULE_NAME, SEARCH_RULE_NAME
+
+
+KEYWORD_EXPERIMENT_ACTIVE_STATUSES = ("active", "awaiting_review")
+KEYWORD_EXPERIMENT_COOLDOWN_STATUS = "cooling"
+
+
+def normalize_keyword(keyword: str) -> str:
+    """Normalize a keyword for exact experiment-lock matching."""
+
+    return " ".join(str(keyword or "").casefold().split())
 
 
 def init_bid_db(root: Path) -> sqlite3.Connection:
@@ -69,6 +80,85 @@ def init_bid_db(root: Path) -> sqlite3.Connection:
     )
     db.execute(
         """
+        CREATE TABLE IF NOT EXISTS keyword_rank_history (
+            campaign_id INTEGER NOT NULL,
+            nm_id INTEGER NOT NULL,
+            stat_date TEXT NOT NULL,
+            norm_query TEXT NOT NULL,
+            avg_position REAL NOT NULL,
+            views INTEGER NOT NULL,
+            clicks INTEGER NOT NULL,
+            atbs INTEGER NOT NULL,
+            orders INTEGER NOT NULL,
+            shks INTEGER NOT NULL,
+            spend REAL NOT NULL,
+            collected_at TEXT NOT NULL,
+            PRIMARY KEY (campaign_id, nm_id, stat_date, norm_query)
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS keyword_experiments (
+            test_id TEXT PRIMARY KEY,
+            campaign_id INTEGER NOT NULL,
+            nm_id INTEGER NOT NULL,
+            norm_query TEXT NOT NULL,
+            normalized_keyword TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('draft', 'active', 'awaiting_review', 'closed')),
+            hypothesis TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            expires_at TEXT,
+            closed_at TEXT,
+            created_by TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS keyword_experiment_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            test_id TEXT NOT NULL,
+            captured_at TEXT NOT NULL,
+            stat_date TEXT NOT NULL,
+            source_collected_at TEXT,
+            campaign_id INTEGER NOT NULL,
+            nm_id INTEGER NOT NULL,
+            placement TEXT NOT NULL,
+            norm_query TEXT NOT NULL,
+            normalized_keyword TEXT NOT NULL,
+            current_bid REAL,
+            avg_position REAL,
+            views INTEGER,
+            clicks INTEGER,
+            atbs INTEGER,
+            orders INTEGER,
+            spend REAL,
+            data_quality TEXT NOT NULL
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS keyword_experiment_cooldown_locks (
+            test_id TEXT PRIMARY KEY,
+            campaign_id INTEGER NOT NULL,
+            nm_id INTEGER NOT NULL,
+            norm_query TEXT NOT NULL,
+            normalized_keyword TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('cooling')),
+            reserved_at TEXT NOT NULL,
+            eligible_at TEXT NOT NULL,
+            last_action_at TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    db.execute(
+        """
         CREATE INDEX IF NOT EXISTS idx_bid_actions_daily_scope
         ON bid_actions(action_date, rule_name, campaign_id, nm_id, placement, norm_query, dry_run)
         """
@@ -85,8 +175,59 @@ def init_bid_db(root: Path) -> sqlite3.Connection:
         ON bid_checks(rule_name, campaign_id, nm_id, placement, norm_query, checked_at, dry_run)
         """
     )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_keyword_rank_history_keyword_date
+        ON keyword_rank_history(campaign_id, nm_id, norm_query, stat_date)
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_keyword_experiments_scope_status
+        ON keyword_experiments(campaign_id, nm_id, normalized_keyword, status)
+        """
+    )
+    db.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_keyword_experiments_active_scope
+        ON keyword_experiments(campaign_id, nm_id, normalized_keyword)
+        WHERE status IN ('active', 'awaiting_review')
+        """
+    )
+    db.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_keyword_experiment_snapshot_stat_date
+        ON keyword_experiment_snapshots(
+            test_id, campaign_id, nm_id, placement, normalized_keyword, stat_date
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_keyword_experiment_snapshots_scope_captured
+        ON keyword_experiment_snapshots(
+            campaign_id, nm_id, placement, normalized_keyword, captured_at
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_keyword_experiment_cooldown_scope
+        ON keyword_experiment_cooldown_locks(campaign_id, nm_id, normalized_keyword)
+        WHERE status = 'cooling'
+        """
+    )
     db.commit()
     return db
+
+
+def open_bid_db_readonly(root: Path) -> sqlite3.Connection:
+    """Open the local bid database without creating tables or changing state."""
+
+    db_path = (root / "logs" / "monitor.db").resolve()
+    if not db_path.is_file():
+        raise FileNotFoundError(f"bid database does not exist: {db_path}")
+    return sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
 
 
 def log_bid_check(db: sqlite3.Connection, row: dict[str, Any]) -> None:
@@ -148,6 +289,491 @@ def log_bid_action(db: sqlite3.Connection, row: dict[str, Any]) -> None:
             f"INSERT INTO bid_actions ({', '.join(fields)}) VALUES ({placeholders})",
             [row.get(field) for field in fields],
         )
+
+
+def log_keyword_rank_history(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    rows: list[dict[str, Any]],
+    collected_at: datetime,
+) -> int:
+    values: list[tuple[Any, ...]] = []
+    collected = collected_at.isoformat(timespec="seconds")
+    for row in rows:
+        stat_date = str(row.get("stat_date") or "").strip()
+        norm_query = str(row.get("norm_query") or "").strip()
+        try:
+            avg_position = float(row.get("avg_position"))
+        except (TypeError, ValueError):
+            continue
+        if not stat_date or not norm_query:
+            continue
+        values.append(
+            (
+                int(campaign_id),
+                int(nm_id),
+                stat_date,
+                norm_query,
+                avg_position,
+                int(row.get("views") or 0),
+                int(row.get("clicks") or 0),
+                int(row.get("atbs") or 0),
+                int(row.get("orders") or 0),
+                int(row.get("shks") or 0),
+                float(row.get("spend") or 0),
+                collected,
+            )
+        )
+    if not values:
+        return 0
+    with db:
+        db.executemany(
+            """
+            INSERT INTO keyword_rank_history (
+                campaign_id, nm_id, stat_date, norm_query, avg_position,
+                views, clicks, atbs, orders, shks, spend, collected_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(campaign_id, nm_id, stat_date, norm_query) DO UPDATE SET
+                avg_position = excluded.avg_position,
+                views = excluded.views,
+                clicks = excluded.clicks,
+                atbs = excluded.atbs,
+                orders = excluded.orders,
+                shks = excluded.shks,
+                spend = excluded.spend,
+                collected_at = excluded.collected_at
+            """,
+            values,
+        )
+    return len(values)
+
+
+def latest_keyword_rank_history_row(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    keyword: str,
+) -> dict[str, Any] | None:
+    row = db.execute(
+        """
+        SELECT stat_date, collected_at, avg_position, views, clicks, atbs, orders, spend
+        FROM keyword_rank_history
+        WHERE campaign_id = ? AND nm_id = ? AND norm_query = ?
+        ORDER BY stat_date DESC, collected_at DESC
+        LIMIT 1
+        """,
+        (int(campaign_id), int(nm_id), keyword),
+    ).fetchone()
+    if row is None:
+        return None
+    fields = ["stat_date", "source_collected_at", "avg_position", "views", "clicks", "atbs", "orders", "spend"]
+    return dict(zip(fields, row, strict=True))
+
+
+def upsert_keyword_experiment_snapshot(db: sqlite3.Connection, row: dict[str, Any]) -> None:
+    """Store one replaceable daily observation for an exact experiment scope."""
+
+    fields = [
+        "test_id",
+        "captured_at",
+        "stat_date",
+        "source_collected_at",
+        "campaign_id",
+        "nm_id",
+        "placement",
+        "norm_query",
+        "normalized_keyword",
+        "current_bid",
+        "avg_position",
+        "views",
+        "clicks",
+        "atbs",
+        "orders",
+        "spend",
+        "data_quality",
+    ]
+    values = [row.get(field) for field in fields]
+    values[-1] = json.dumps(values[-1] or {}, ensure_ascii=False, sort_keys=True)
+    placeholders = ", ".join("?" for _ in fields)
+    with db:
+        db.execute(
+            f"""
+            INSERT INTO keyword_experiment_snapshots ({', '.join(fields)})
+            VALUES ({placeholders})
+            ON CONFLICT(test_id, campaign_id, nm_id, placement, normalized_keyword, stat_date)
+            DO UPDATE SET
+                captured_at = excluded.captured_at,
+                source_collected_at = excluded.source_collected_at,
+                norm_query = excluded.norm_query,
+                current_bid = excluded.current_bid,
+                avg_position = excluded.avg_position,
+                views = excluded.views,
+                clicks = excluded.clicks,
+                atbs = excluded.atbs,
+                orders = excluded.orders,
+                spend = excluded.spend,
+                data_quality = excluded.data_quality
+            """,
+            values,
+        )
+
+
+def keyword_experiment_snapshots(
+    db: sqlite3.Connection,
+    test_id: str,
+) -> list[dict[str, Any]]:
+    fields = [
+        "test_id",
+        "captured_at",
+        "stat_date",
+        "source_collected_at",
+        "campaign_id",
+        "nm_id",
+        "placement",
+        "norm_query",
+        "normalized_keyword",
+        "current_bid",
+        "avg_position",
+        "views",
+        "clicks",
+        "atbs",
+        "orders",
+        "spend",
+        "data_quality",
+    ]
+    rows = db.execute(
+        f"""
+        SELECT {', '.join(fields)}
+        FROM keyword_experiment_snapshots
+        WHERE test_id = ?
+        ORDER BY stat_date, captured_at
+        """,
+        (test_id.strip(),),
+    ).fetchall()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        record = dict(zip(fields, row, strict=True))
+        try:
+            record["data_quality"] = json.loads(record["data_quality"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            record["data_quality"] = {"parse_error": True}
+        result.append(record)
+    return result
+
+
+def _cooldown_lock_record(row: sqlite3.Row | tuple[Any, ...] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    fields = [
+        "test_id",
+        "campaign_id",
+        "nm_id",
+        "norm_query",
+        "normalized_keyword",
+        "status",
+        "reserved_at",
+        "eligible_at",
+        "last_action_at",
+        "created_by",
+        "notes",
+    ]
+    if isinstance(row, sqlite3.Row):
+        return {field: row[field] for field in fields}
+    return dict(zip(fields, row, strict=True))
+
+
+def create_keyword_experiment_cooldown_lock(
+    db: sqlite3.Connection,
+    test_id: str,
+    campaign_id: int,
+    nm_id: int,
+    keyword: str,
+    reserved_at: datetime,
+    eligible_at: datetime,
+    last_action_at: datetime,
+    created_by: str,
+    notes: str = "",
+) -> dict[str, Any]:
+    normalized_keyword = normalize_keyword(keyword)
+    try:
+        with db:
+            db.execute(
+                """
+                INSERT INTO keyword_experiment_cooldown_locks (
+                    test_id, campaign_id, nm_id, norm_query, normalized_keyword, status,
+                    reserved_at, eligible_at, last_action_at, created_by, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    test_id.strip(),
+                    int(campaign_id),
+                    int(nm_id),
+                    keyword.strip(),
+                    normalized_keyword,
+                    KEYWORD_EXPERIMENT_COOLDOWN_STATUS,
+                    reserved_at.isoformat(timespec="seconds"),
+                    eligible_at.isoformat(timespec="seconds"),
+                    last_action_at.isoformat(timespec="seconds"),
+                    created_by.strip() or "local-user",
+                    notes.strip(),
+                ),
+            )
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("another cooldown reservation already owns this exact keyword scope") from exc
+    record = get_keyword_experiment_cooldown_lock(db, test_id)
+    if record is None:
+        raise RuntimeError("cooldown reservation was not persisted")
+    return record
+
+
+def get_keyword_experiment_cooldown_lock(db: sqlite3.Connection, test_id: str) -> dict[str, Any] | None:
+    row = db.execute(
+        """
+        SELECT test_id, campaign_id, nm_id, norm_query, normalized_keyword, status,
+               reserved_at, eligible_at, last_action_at, created_by, notes
+        FROM keyword_experiment_cooldown_locks
+        WHERE test_id = ?
+        """,
+        (test_id.strip(),),
+    ).fetchone()
+    return _cooldown_lock_record(row)
+
+
+def delete_keyword_experiment_cooldown_lock(db: sqlite3.Connection, test_id: str) -> bool:
+    with db:
+        cursor = db.execute(
+            "DELETE FROM keyword_experiment_cooldown_locks WHERE test_id = ?",
+            (test_id.strip(),),
+        )
+    return cursor.rowcount == 1
+
+
+def _experiment_record(row: sqlite3.Row | tuple[Any, ...] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    fields = [
+        "test_id",
+        "campaign_id",
+        "nm_id",
+        "norm_query",
+        "normalized_keyword",
+        "status",
+        "hypothesis",
+        "created_at",
+        "started_at",
+        "expires_at",
+        "closed_at",
+        "created_by",
+        "notes",
+    ]
+    if isinstance(row, sqlite3.Row):
+        return {field: row[field] for field in fields}
+    return dict(zip(fields, row, strict=True))
+
+
+def create_keyword_experiment_draft(
+    db: sqlite3.Connection,
+    test_id: str,
+    campaign_id: int,
+    nm_id: int,
+    keyword: str,
+    hypothesis: str,
+    created_by: str,
+    now: datetime,
+) -> dict[str, Any]:
+    normalized_keyword = normalize_keyword(keyword)
+    if not test_id.strip() or not normalized_keyword:
+        raise ValueError("test_id and keyword are required")
+    created_at = now.isoformat(timespec="seconds")
+    with db:
+        db.execute(
+            """
+            INSERT INTO keyword_experiments (
+                test_id, campaign_id, nm_id, norm_query, normalized_keyword, status,
+                hypothesis, created_at, created_by
+            ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?)
+            """,
+            (
+                test_id.strip(),
+                int(campaign_id),
+                int(nm_id),
+                keyword.strip(),
+                normalized_keyword,
+                hypothesis.strip(),
+                created_at,
+                created_by.strip() or "local-user",
+            ),
+        )
+    return get_keyword_experiment(db, test_id)
+
+
+def update_keyword_experiment_draft_plan(
+    db: sqlite3.Connection,
+    test_id: str,
+    hypothesis: str,
+    notes: str = "",
+) -> dict[str, Any]:
+    if not test_id.strip() or not hypothesis.strip():
+        raise ValueError("test_id and hypothesis are required")
+    with db:
+        cursor = db.execute(
+            """
+            UPDATE keyword_experiments
+            SET hypothesis = ?, notes = ?
+            WHERE test_id = ? AND status = 'draft'
+            """,
+            (hypothesis.strip(), notes.strip(), test_id.strip()),
+        )
+    if cursor.rowcount != 1:
+        raise ValueError("only a draft keyword experiment plan can be updated")
+    return get_keyword_experiment(db, test_id)
+
+
+def activate_keyword_experiment(
+    db: sqlite3.Connection,
+    test_id: str,
+    expires_at: datetime,
+    now: datetime,
+    notes: str = "",
+) -> dict[str, Any]:
+    started_at = now.isoformat(timespec="seconds")
+    expiry = expires_at.isoformat(timespec="seconds")
+    try:
+        with db:
+            cursor = db.execute(
+                """
+                UPDATE keyword_experiments
+                SET status = 'active', started_at = ?, expires_at = ?, notes = ?
+                WHERE test_id = ? AND status = 'draft'
+                """,
+                (started_at, expiry, notes.strip(), test_id.strip()),
+            )
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("another active keyword experiment already owns this exact scope") from exc
+    if cursor.rowcount != 1:
+        raise ValueError("only a draft keyword experiment can be activated")
+    return get_keyword_experiment(db, test_id)
+
+
+def close_keyword_experiment(
+    db: sqlite3.Connection,
+    test_id: str,
+    now: datetime,
+    notes: str = "",
+) -> dict[str, Any]:
+    closed_at = now.isoformat(timespec="seconds")
+    with db:
+        cursor = db.execute(
+            """
+            UPDATE keyword_experiments
+            SET status = 'closed', closed_at = ?, notes = ?
+            WHERE test_id = ? AND status IN ('draft', 'active', 'awaiting_review')
+            """,
+            (closed_at, notes.strip(), test_id.strip()),
+        )
+    if cursor.rowcount != 1:
+        raise ValueError("keyword experiment is already closed or does not exist")
+    return get_keyword_experiment(db, test_id)
+
+
+def advance_expired_keyword_experiments(db: sqlite3.Connection, now: datetime) -> int:
+    """Keep expired experiments locked until their result is explicitly reviewed."""
+
+    timestamp = now.isoformat(timespec="seconds")
+    with db:
+        cursor = db.execute(
+            """
+            UPDATE keyword_experiments
+            SET status = 'awaiting_review'
+            WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?
+            """,
+            (timestamp,),
+        )
+    return int(cursor.rowcount)
+
+
+def get_keyword_experiment(db: sqlite3.Connection, test_id: str) -> dict[str, Any]:
+    row = db.execute(
+        """
+        SELECT test_id, campaign_id, nm_id, norm_query, normalized_keyword, status,
+               hypothesis, created_at, started_at, expires_at, closed_at, created_by, notes
+        FROM keyword_experiments
+        WHERE test_id = ?
+        """,
+        (test_id.strip(),),
+    ).fetchone()
+    record = _experiment_record(row)
+    if record is None:
+        raise ValueError("keyword experiment does not exist")
+    return record
+
+
+def list_keyword_experiments(db: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
+    advance_expired_keyword_experiments(db, now)
+    rows = db.execute(
+        """
+        SELECT test_id, campaign_id, nm_id, norm_query, normalized_keyword, status,
+               hypothesis, created_at, started_at, expires_at, closed_at, created_by, notes
+        FROM keyword_experiments
+        ORDER BY created_at DESC, test_id DESC
+        """
+    ).fetchall()
+    return [record for row in rows if (record := _experiment_record(row)) is not None]
+
+
+def keyword_experiment_locks(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    now: datetime,
+) -> dict[str, dict[str, Any]]:
+    advance_expired_keyword_experiments(db, now)
+    placeholders = ", ".join("?" for _ in KEYWORD_EXPERIMENT_ACTIVE_STATUSES)
+    rows = db.execute(
+        f"""
+        SELECT test_id, campaign_id, nm_id, norm_query, normalized_keyword, status,
+               hypothesis, created_at, started_at, expires_at, closed_at, created_by, notes
+        FROM keyword_experiments
+        WHERE campaign_id = ? AND nm_id = ? AND status IN ({placeholders})
+        """,
+        (int(campaign_id), int(nm_id), *KEYWORD_EXPERIMENT_ACTIVE_STATUSES),
+    ).fetchall()
+    locks = {
+        str(record["normalized_keyword"]): record
+        for row in rows
+        if (record := _experiment_record(row)) is not None
+    }
+    cooldown_rows = db.execute(
+        """
+        SELECT test_id, campaign_id, nm_id, norm_query, normalized_keyword, status,
+               reserved_at, eligible_at, last_action_at, created_by, notes
+        FROM keyword_experiment_cooldown_locks
+        WHERE campaign_id = ? AND nm_id = ? AND status = ?
+        """,
+        (int(campaign_id), int(nm_id), KEYWORD_EXPERIMENT_COOLDOWN_STATUS),
+    ).fetchall()
+    for row in cooldown_rows:
+        reservation = _cooldown_lock_record(row)
+        if reservation is None:
+            continue
+        locks[str(reservation["normalized_keyword"])] = {
+            "test_id": reservation["test_id"],
+            "campaign_id": reservation["campaign_id"],
+            "nm_id": reservation["nm_id"],
+            "norm_query": reservation["norm_query"],
+            "normalized_keyword": reservation["normalized_keyword"],
+            "status": KEYWORD_EXPERIMENT_COOLDOWN_STATUS,
+            "hypothesis": "",
+            "created_at": reservation["reserved_at"],
+            "started_at": reservation["reserved_at"],
+            "expires_at": reservation["eligible_at"],
+            "closed_at": None,
+            "created_by": reservation["created_by"],
+            "notes": reservation["notes"],
+            "last_action_at": reservation["last_action_at"],
+        }
+    return locks
 
 
 def recent_bid_action(
@@ -283,8 +909,25 @@ def last_recommendation_action(
 
 __all__ = [
     "init_bid_db",
+    "open_bid_db_readonly",
     "log_bid_check",
     "log_bid_action",
+    "log_keyword_rank_history",
+    "latest_keyword_rank_history_row",
+    "upsert_keyword_experiment_snapshot",
+    "keyword_experiment_snapshots",
+    "normalize_keyword",
+    "create_keyword_experiment_cooldown_lock",
+    "get_keyword_experiment_cooldown_lock",
+    "delete_keyword_experiment_cooldown_lock",
+    "create_keyword_experiment_draft",
+    "update_keyword_experiment_draft_plan",
+    "activate_keyword_experiment",
+    "close_keyword_experiment",
+    "get_keyword_experiment",
+    "list_keyword_experiments",
+    "keyword_experiment_locks",
+    "advance_expired_keyword_experiments",
     "recent_bid_action",
     "daily_bid_action_count",
     "last_keyword_bid_action",

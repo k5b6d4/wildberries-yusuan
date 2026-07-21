@@ -7,7 +7,9 @@ param(
     [switch]$SearchOnly,
     [switch]$RecommendationOnly,
     [switch]$ApplyBothBidScopes,
-    [int]$IntervalSeconds = 0
+    [int]$IntervalSeconds = 0,
+    [switch]$UseDispatcher,
+    [string]$DispatcherAddress = "127.0.0.1:8879"
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,6 +18,17 @@ $Script = Join-Path $Root "wb_bid_monitor.py"
 $Logs = Join-Path $Root "logs"
 $SupervisorLog = Join-Path $Logs "bid_monitor_supervisor.log"
 $Heartbeat = Join-Path $Logs "bid_monitor.heartbeat"
+
+if ($UseDispatcher) {
+    $env:WB_API_DISPATCHER_READS = "1"
+    $env:WB_API_DISPATCHER_WRITES = "1"
+    $env:WB_API_DISPATCHER_ADDRESS = $DispatcherAddress
+}
+else {
+    Remove-Item Env:WB_API_DISPATCHER_READS -ErrorAction SilentlyContinue
+    Remove-Item Env:WB_API_DISPATCHER_WRITES -ErrorAction SilentlyContinue
+    Remove-Item Env:WB_API_DISPATCHER_ADDRESS -ErrorAction SilentlyContinue
+}
 
 if ($SearchOnly -and $RecommendationOnly) {
     throw "Use only one of -SearchOnly or -RecommendationOnly."
@@ -71,7 +84,7 @@ if ($IntervalSeconds -gt 0) {
 }
 
 $delay = $RestartDelaySeconds
-Write-SupervisorLog "Bid supervisor started. root=$Root restart_delay=${RestartDelaySeconds}s heartbeat_timeout=${HeartbeatTimeoutSeconds}s args=$($baseArguments -join ' ')"
+Write-SupervisorLog "Bid supervisor started. root=$Root restart_delay=${RestartDelaySeconds}s heartbeat_timeout=${HeartbeatTimeoutSeconds}s dispatcher=$UseDispatcher args=$($baseArguments -join ' ')"
 
 while ($true) {
     $startedAt = Get-Date

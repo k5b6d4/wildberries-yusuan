@@ -4,6 +4,7 @@ This layer is the stable business entrypoint for web/api/jobs. It preserves the
 current bid monitor behavior while keeping CLI concerns in `wb.bids`.
 """
 
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 import sqlite3
@@ -11,7 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from wb.bids.bid_actions import apply_keyword_plans, apply_recommendation_plan
-from wb.bids.bid_api import campaign_contexts
+from wb.bids.bid_api import campaign_contexts, campaign_stats_summaries
 from wb.bids.bid_models import (
     RECOMMENDATION_RULE_NAME,
     SEARCH_RULE_NAME,
@@ -20,9 +21,39 @@ from wb.bids.bid_models import (
     bid_rules,
     today_string,
 )
-from wb.bids.recommendation_bid_rules import log_recommendation_plan, recommendation_plan_for_context
+from wb.bids.recommendation_bid_rules import (
+    log_recommendation_plan,
+    recommendation_plan_for_context,
+    recommendation_stats_windows,
+)
 from wb.bids.search_keyword_bid_rules import keyword_plans_for_context, log_keyword_plans
 from wb.storage.bid_sqlite_store import log_bid_check
+
+
+def _prefetch_recommendation_stats(
+    token: str,
+    contexts: list[Any],
+    rules: dict[str, Any],
+    now: datetime,
+) -> dict[int, dict[tuple[str, str], dict[str, Any]]]:
+    """Aggregate identical fullstats windows without changing bid decisions."""
+
+    grouped_ids: dict[tuple[str, str], set[int]] = defaultdict(set)
+    window_bounds: dict[tuple[str, str], tuple[datetime, datetime]] = {}
+    for ctx in contexts:
+        history_start, recent_start = recommendation_stats_windows(ctx, rules, now)
+        for start in (history_start, recent_start):
+            key = (start.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"))
+            grouped_ids[key].add(ctx.campaign_id)
+            window_bounds.setdefault(key, (start, now))
+
+    prefetched: dict[int, dict[tuple[str, str], dict[str, Any]]] = defaultdict(dict)
+    for key, campaign_ids in grouped_ids.items():
+        start, end = window_bounds[key]
+        summaries = campaign_stats_summaries(token, campaign_ids, start, end)
+        for campaign_id in campaign_ids:
+            prefetched[campaign_id][key] = summaries[campaign_id]
+    return dict(prefetched)
 
 
 def run_bid_check_once(
@@ -42,6 +73,18 @@ def run_bid_check_once(
     contexts = campaign_contexts(config, token, selected_ids)
     if apply_changes and not selected_ids and not config.get("bid_automation", {}).get("allow_apply_all_campaigns", False):
         raise SystemExit("--apply requires --campaign-id unless bid_automation.allow_apply_all_campaigns=true")
+
+    recommendation_contexts = [
+        ctx
+        for ctx in contexts
+        if ctx.status in {STATUS_ACTIVE, STATUS_PAUSED}
+        and (ctx.advert.get("settings") or {}).get("placements", {}).get("recommendations")
+    ]
+    prefetched_recommendation_stats = (
+        _prefetch_recommendation_stats(token, recommendation_contexts, rules, now)
+        if run_recommendations and recommendation_contexts
+        else {}
+    )
 
     for ctx in contexts:
         if ctx.status not in {STATUS_ACTIVE, STATUS_PAUSED}:
@@ -73,7 +116,15 @@ def run_bid_check_once(
                 print(f"{ctx.campaign_id}/{ctx.nm_id}: search error: {exc}")
 
         if run_recommendations and (ctx.advert.get("settings") or {}).get("placements", {}).get("recommendations"):
-            plan = recommendation_plan_for_context(token, ctx, rules, db, now, day)
+            plan = recommendation_plan_for_context(
+                token,
+                ctx,
+                rules,
+                db,
+                now,
+                day,
+                prefetched_recommendation_stats.get(ctx.campaign_id),
+            )
             log_recommendation_plan(db, plan, now, day, apply_changes)
             if apply_changes:
                 apply_recommendation_plan(db, token, plan, rules, now, day)

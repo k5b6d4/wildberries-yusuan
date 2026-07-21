@@ -138,17 +138,34 @@ E: score < 30
   - Prefer disabling when the keyword has clear wasted spend or semantic mismatch.
   - If not disabling yet, set no higher than keyword `R50 + buffer` or the API minimum bid.
 
-Automatic disable is allowed only for a conservative E-grade case:
+Automatic disable uses a 30-day zero-order waste rule plus the semantic mismatch rule.
+The 30-day spend thresholds are dynamic: use the campaign's no-order spend
+distribution when available, but never below the configured safety floors.
 
 ```text
-grade = E
-views >= 300
-clicks >= 20
-orders = 0
-cart adds = 0
-recent 7-day orders = 0
-recent 7-day cart adds = 0
+high_spend = max(keyword_disable_high_spend_min, no_order_spend_p90)
+medium_spend = max(keyword_disable_medium_spend_min, no_order_spend_p75)
+high_r50 = keyword_disable_high_r50_threshold
 ```
+
+Direct automatic disable is allowed for high-confidence cases:
+
+- E + orders = 0 + clicks >= 15 + spend >= high_spend + score <= 30.
+- E + orders = 0 + clicks >= 15 + spend >= medium_spend + recent 7-day cart adds = 0 + recent 7-day orders = 0.
+- E + the legacy no-cart/no-order sample gate: views >= 300, clicks >= 20, cart adds = 0, recent cart adds = 0, recent orders = 0.
+- D/E broad expensive terms: orders = 0, clicks >= 20, spend >= high_spend, recent cart adds/orders = 0, high R50, and at least 6 successful prior bid writes.
+- D terms: orders = 0, clicks >= 20, spend >= high_spend, recent cart adds/orders = 0. These still wait for the post-change observation lock to end.
+- C terms: orders = 0, clicks >= 20, spend >= 500, recent cart adds/orders = 0. These also wait for the post-change observation lock.
+
+High-confidence E waste may bypass the post-change observation lock because the
+decision is based on longer 30-day evidence rather than the last write only.
+D/C disables do not bypass the observation lock.
+
+Zero-order terms with cart-add or CTR signal are not disabled only because they
+have no orders. If a C/D/E term has orders = 0, clicks >= 10, and no-order spend
+above the medium threshold, the bid target is capped to keyword `R50 + buffer`
+instead of `R61/R76`. This keeps related exploratory terms from chasing expensive
+traffic while preserving low-price observation.
 
 Semantic mismatch direct disable is a separate manually configured safety rule:
 
@@ -221,6 +238,7 @@ Effect score starts from 50 and is adjusted by post-action orders, cart adds, wa
 Grade-specific follow-up rules:
 
 - A after R76:
+  - From 6 to 24 hours, two or more post-change cart adds with no order keep the keyword at its current bid so delayed conversion can be observed through the full 24-hour window.
   - If R76 brings clicks/spend but no orders and weak cart adds, downshift to `R61 + buffer` even if the base score is still A.
   - After an effect downshift, do not immediately chase R76 again during the lockout window.
 - B after R76:
@@ -295,6 +313,34 @@ Dayparting never upgrades a keyword. It only caps a selected higher band to a sa
 - There is no per-run keyword count cap. If multiple keywords need changes in one check, process all eligible keyword changes.
 - Live keyword bid writes are submitted one keyword per request with a 5-second delay between keywords.
 - Disable actions should not be auto-reversed within 24 hours; re-enable only after review or a separate recovery rule.
+
+### Keyword Rank History
+
+- Each search-keyword check reads the last `recent_days` of WB keyword daily statistics; the current value is 7 days.
+- `stat.avgPos` is stored in `logs/monitor.db.keyword_rank_history` with the statistic date, keyword, impressions, clicks, cart adds, orders, units, spend, and collection time.
+- The log is unique per campaign, product, keyword, and statistic date. Later reads refresh the same day rather than creating 30-minute duplicates; earlier dates remain available for trend analysis.
+- `avgPos` is the paid promotion average display position. It is not the product's organic search rank and does not change bid decisions by itself.
+
+### Keyword Experiment Lock
+
+Use a keyword experiment lock when a separate test needs to observe how a manually selected bid affects traffic. The lock scope is exact: `campaign_id + nm_id + normalized keyword`.
+
+- An active lock continues all normal reads, scoring, recommendation-price capture, paid-position history, and bid-check logging for that keyword.
+- It blocks only automatic search-keyword writes for that exact keyword: normal bid changes, semantic-mismatch disables, and score-based disables. It does not pause the campaign or change recommendation-placement bidding.
+- A lock is created as `draft`, then must be explicitly started. No keyword experiment lock is enabled by default.
+- After its configured duration, an active lock changes to `awaiting_review` and remains write-blocked until explicitly closed. This prevents an automatic write from ending a traffic observation before its result is reviewed.
+- Local lifecycle changes are recorded in `action_requests` and `action_audit_events`. They do not send a Wildberries bid write.
+
+The local control command is intentionally separate from the bid monitor:
+
+```powershell
+python -m wb.jobs.keyword_experiment_job create --test-id traffic-test-001 --campaign-id 37073953 --nm-id <nm_id> --keyword "<keyword>" --hypothesis "manual bid traffic test"
+python -m wb.jobs.keyword_experiment_job start --test-id traffic-test-001 --duration-hours 24
+python -m wb.jobs.keyword_experiment_job close --test-id traffic-test-001 --notes "review completed"
+python -m wb.jobs.keyword_experiment_job list
+```
+
+Do not start a lock until the operator explicitly identifies the campaign, SKU, keyword, hypothesis, and observation duration.
 
 ### Required Logging
 

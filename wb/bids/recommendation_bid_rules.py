@@ -21,15 +21,13 @@ from wb.storage.bid_sqlite_store import (
 )
 
 
-def recommendation_plan_for_context(
-    token: str,
+def recommendation_stats_windows(
     ctx: CampaignContext,
     rules: dict[str, Any],
-    db: sqlite3.Connection,
     now: datetime,
-    day: str,
-) -> RecommendationPlan:
-    current_bid = ctx.recommendation_bid
+) -> tuple[datetime, datetime]:
+    """Return the unchanged history/recent windows used by the bid rule."""
+
     created_raw = (ctx.advert.get("timestamps") or {}).get("created")
     try:
         created_at = datetime.fromisoformat(created_raw).astimezone(now.tzinfo) if created_raw else now
@@ -37,8 +35,32 @@ def recommendation_plan_for_context(
         created_at = now
     start = max(created_at, now - timedelta(days=int(rules["max_history_days"]) - 1))
     recent_start = now - timedelta(days=int(rules["recent_days"]) - 1)
-    long_stats = campaign_stats_summary(token, ctx.campaign_id, start, now)
-    recent_stats = campaign_stats_summary(token, ctx.campaign_id, recent_start, now)
+    return start, recent_start
+
+
+def recommendation_plan_for_context(
+    token: str,
+    ctx: CampaignContext,
+    rules: dict[str, Any],
+    db: sqlite3.Connection,
+    now: datetime,
+    day: str,
+    prefetched_stats: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> RecommendationPlan:
+    current_bid = ctx.recommendation_bid
+    start, recent_start = recommendation_stats_windows(ctx, rules, now)
+    history_key = (start.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"))
+    recent_key = (recent_start.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"))
+    long_stats = (
+        prefetched_stats[history_key]
+        if prefetched_stats is not None and history_key in prefetched_stats
+        else campaign_stats_summary(token, ctx.campaign_id, start, now)
+    )
+    recent_stats = (
+        prefetched_stats[recent_key]
+        if prefetched_stats is not None and recent_key in prefetched_stats
+        else campaign_stats_summary(token, ctx.campaign_id, recent_start, now)
+    )
     stats = {
         "history": {"from": start.strftime("%Y-%m-%d"), "to": now.strftime("%Y-%m-%d"), "metrics": long_stats},
         "recent": {"from": recent_start.strftime("%Y-%m-%d"), "to": now.strftime("%Y-%m-%d"), "metrics": recent_stats},
@@ -209,5 +231,6 @@ def log_recommendation_plan(
 
 __all__ = [
     "recommendation_plan_for_context",
+    "recommendation_stats_windows",
     "log_recommendation_plan",
 ]

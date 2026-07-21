@@ -10,6 +10,7 @@ import sqlite3
 import time
 from typing import Any
 
+from wb.core.api_write_intent import WriteVerificationRequired, make_write_intent
 from wb.bids.bid_api import get_adverts, get_keyword_bids, get_keyword_minus, get_normquery_list
 from wb.bids.bid_models import (
     CampaignContext,
@@ -19,8 +20,14 @@ from wb.bids.bid_models import (
     SEARCH_RULE_NAME,
     rub_from_kopecks,
 )
-from wb.core.wb_api_client import ADVERT_API, request_json
-from wb.storage.bid_sqlite_store import log_bid_action
+from wb.core.wb_api_client import ADVERT_API, request_json, resolve_write_verification
+from wb.storage.bid_sqlite_store import (
+    get_keyword_experiment,
+    keyword_experiment_locks,
+    log_bid_action,
+    log_bid_check,
+    normalize_keyword,
+)
 
 
 def set_keyword_bids(
@@ -44,16 +51,152 @@ def set_keyword_bids(
             ]
         }
         try:
-            payload = request_json("POST", f"{ADVERT_API}/adv/v0/normquery/bids", token, body)
+            intent = make_write_intent(
+                "set_keyword_bid",
+                execution_key=f"{datetime.now().date().isoformat()}:{campaign_id}:{nm_id}:{plan.keyword}:{plan.target_bid}",
+                campaign_id=campaign_id,
+                nm_id=nm_id,
+                placement="search",
+                norm_query=plan.keyword,
+                target_value=str(plan.target_bid),
+            )
+            payload = request_json("POST", f"{ADVERT_API}/adv/v0/normquery/bids", token, body, write_intent=intent)
             if not isinstance(payload, dict):
                 raise TypeError(f"unexpected keyword bid response: {type(payload).__name__}")
             result["success"].extend(payload.get("success") or [])
             result["failed"].extend(payload.get("failed") or [])
+        except WriteVerificationRequired as exc:
+            result["failed"].append({"norm_query": plan.keyword, "dispatcher_request_id": exc.request_id, "error": str(exc)})
         except Exception as exc:
             result["failed"].append({"norm_query": plan.keyword, "error": str(exc)})
         if index < len(changes) - 1 and write_delay_seconds > 0:
             time.sleep(write_delay_seconds)
     return result
+
+
+def set_experiment_keyword_bid(
+    token: str,
+    test_id: str,
+    plan: KeywordPlan,
+) -> dict[str, Any]:
+    """Submit exactly one test-id-bound search-keyword bid request.
+
+    This is intentionally separate from the normal batch writer: the write
+    intent and dispatcher idempotency key carry the experiment id, and the
+    caller must have passed :func:`validate_experiment_keyword_write_lock`.
+    """
+
+    if not test_id.strip():
+        raise PermissionError("an explicit test_id is required for an experiment keyword write")
+    if plan.decision != "change" or plan.target_bid is None:
+        raise ValueError("an experiment keyword write requires a concrete change plan")
+    body = {
+        "bids": [
+            {
+                "advert_id": plan.campaign_id,
+                "nm_id": plan.nm_id,
+                "norm_query": plan.keyword,
+                "bid": int(plan.target_bid),
+            }
+        ]
+    }
+    intent = make_write_intent(
+        "set_experiment_keyword_bid",
+        execution_key=(
+            f"{test_id.strip()}:{plan.campaign_id}:{plan.nm_id}:"
+            f"{plan.keyword}:{int(plan.target_bid)}"
+        ),
+        campaign_id=plan.campaign_id,
+        nm_id=plan.nm_id,
+        placement="search",
+        norm_query=plan.keyword,
+        target_value=str(int(plan.target_bid)),
+    )
+    try:
+        payload = request_json(
+            "POST",
+            f"{ADVERT_API}/adv/v0/normquery/bids",
+            token,
+            body,
+            write_intent=intent,
+        )
+        if not isinstance(payload, dict):
+            raise TypeError(f"unexpected keyword bid response: {type(payload).__name__}")
+        return {
+            "success": list(payload.get("success") or []),
+            "failed": list(payload.get("failed") or []),
+        }
+    except WriteVerificationRequired as exc:
+        return {
+            "success": [],
+            "failed": [
+                {
+                    "norm_query": plan.keyword,
+                    "dispatcher_request_id": exc.request_id,
+                    "error": str(exc),
+                }
+            ],
+        }
+    except Exception as exc:
+        return {"success": [], "failed": [{"norm_query": plan.keyword, "error": str(exc)}]}
+
+
+def validate_experiment_keyword_write_lock(
+    db: sqlite3.Connection,
+    test_id: str,
+    campaign_id: int,
+    nm_id: int,
+    keyword: str,
+    now: datetime,
+) -> dict[str, Any]:
+    """Second-check an explicit active experiment lock before any test write.
+
+    Normal `--apply` never calls this path: it is blocked by
+    :func:`apply_keyword_plans` when an experiment lock exists. Any future
+    experiment-specific write must provide the matching `test_id` and pass this
+    local check immediately before it calls a WB write helper.
+    """
+
+    if not test_id.strip():
+        raise PermissionError("an explicit test_id is required for an experiment keyword write")
+    experiment = get_keyword_experiment(db, test_id)
+    if experiment["status"] != "active":
+        raise PermissionError("only an active experiment may submit an experiment keyword write")
+    if (
+        int(experiment["campaign_id"]) != int(campaign_id)
+        or int(experiment["nm_id"]) != int(nm_id)
+        or str(experiment["normalized_keyword"]) != normalize_keyword(keyword)
+    ):
+        raise PermissionError("test_id does not match the requested exact keyword scope")
+    lock = keyword_experiment_locks(db, campaign_id, nm_id, now).get(normalize_keyword(keyword))
+    if lock is None or str(lock["test_id"]) != test_id.strip() or lock["status"] != "active":
+        raise PermissionError("active experiment lock was not present at write time")
+    return experiment
+
+
+def apply_experiment_keyword_bid(
+    db: sqlite3.Connection,
+    token: str,
+    test_id: str,
+    plan: KeywordPlan,
+    now: datetime,
+    write_delay_seconds: float = 0,
+) -> dict[str, Any]:
+    """Submit through the formal test-id-bound experiment write path only."""
+
+    if plan.decision != "change" or plan.target_bid is None:
+        raise ValueError("an experiment keyword write requires a concrete change plan")
+    validate_experiment_keyword_write_lock(
+        db,
+        test_id,
+        plan.campaign_id,
+        plan.nm_id,
+        plan.keyword,
+        now,
+    )
+    if write_delay_seconds:
+        time.sleep(write_delay_seconds)
+    return set_experiment_keyword_bid(token, test_id, plan)
 
 
 def set_keyword_minus(token: str, campaign_id: int, nm_id: int, keywords: list[str]) -> dict[str, Any]:
@@ -65,7 +208,18 @@ def set_keyword_minus(token: str, campaign_id: int, nm_id: int, keywords: list[s
         "nm_id": nm_id,
         "norm_queries": merged,
     }
-    response = request_json("POST", f"{ADVERT_API}/adv/v0/normquery/set-minus", token, body)
+    intent = make_write_intent(
+        "set_keyword_minus",
+        execution_key=f"{datetime.now().date().isoformat()}:{campaign_id}:{nm_id}:{'|'.join(merged)}",
+        campaign_id=campaign_id,
+        nm_id=nm_id,
+        placement="search",
+        target_value="|".join(merged),
+    )
+    try:
+        response = request_json("POST", f"{ADVERT_API}/adv/v0/normquery/set-minus", token, body, write_intent=intent)
+    except WriteVerificationRequired as exc:
+        response = {"_dispatcher_ambiguous_request_id": exc.request_id}
     return {
         "api_response": response,
         "previous_minus_count": len(current_minus),
@@ -89,7 +243,18 @@ def set_recommendation_bid(token: str, plan: RecommendationPlan) -> dict[str, An
             }
         ]
     }
-    return request_json("PATCH", f"{ADVERT_API}/api/advert/v1/bids", token, body)
+    intent = make_write_intent(
+        "set_recommendation_bid",
+        execution_key=f"{datetime.now().date().isoformat()}:{plan.campaign_id}:{plan.nm_id}:{plan.target_bid}",
+        campaign_id=plan.campaign_id,
+        nm_id=plan.nm_id,
+        placement="recommendations",
+        target_value=str(plan.target_bid),
+    )
+    try:
+        return request_json("PATCH", f"{ADVERT_API}/api/advert/v1/bids", token, body, write_intent=intent)
+    except WriteVerificationRequired as exc:
+        return {"_dispatcher_ambiguous_request_id": exc.request_id}
 
 
 def verify_keyword_bids(
@@ -172,6 +337,50 @@ def apply_keyword_plans(
     now: datetime,
     day: str,
 ) -> None:
+    # A second lookup closes the gap between planning and a real WB write.
+    locks = keyword_experiment_locks(db, ctx.campaign_id, ctx.nm_id, now)
+    blocked = [plan for plan in plans if normalize_keyword(plan.keyword) in locks and plan.decision in {"change", "disable"}]
+    for plan in blocked:
+        experiment = locks[normalize_keyword(plan.keyword)]
+        plan.decision = "hold"
+        plan.reason += f"|keyword_experiment_lock:{experiment['test_id']}:{experiment['status']}"
+        plan.stats["experiment_lock"] = {
+            "test_id": experiment["test_id"],
+            "status": experiment["status"],
+            "started_at": experiment["started_at"],
+            "expires_at": experiment["expires_at"],
+        }
+        log_bid_check(
+            db,
+            {
+                "checked_at": now.isoformat(timespec="seconds"),
+                "date": day,
+                "rule_name": SEARCH_RULE_NAME,
+                "campaign_id": plan.campaign_id,
+                "campaign_name": plan.campaign_name,
+                "nm_id": plan.nm_id,
+                "placement": "search",
+                "norm_query": plan.keyword,
+                "state": plan.state,
+                "current_bid": plan.current_bid,
+                "target_bid": plan.target_bid,
+                "delta": plan.delta,
+                "score": plan.score,
+                "grade": plan.grade,
+                "decision": "hold",
+                "reason": plan.reason,
+                "r50": plan.r50,
+                "r61": plan.r61,
+                "r76": plan.r76,
+                "search_competitive": plan.search_competitive,
+                "search_leader": plan.search_leader,
+                "search_top2": plan.search_top2,
+                "stats_json": json.dumps(plan.stats, ensure_ascii=False),
+                "dry_run": "false",
+            },
+        )
+    if blocked:
+        print(f"{ctx.campaign_id}/{ctx.nm_id}: held {len(blocked)} keyword writes due to experiment locks")
     changes = [plan for plan in plans if plan.decision == "change" and plan.target_bid is not None]
     disables = [plan for plan in plans if plan.decision == "disable"]
     if changes:
@@ -194,6 +403,13 @@ def apply_keyword_plans(
             api_success = plan.keyword in success_keywords
             actual_bid = verified.get(plan.keyword)
             success = actual_bid == plan.target_bid
+            dispatcher_request_id = str((failed_by_keyword.get(plan.keyword) or {}).get("dispatcher_request_id") or "")
+            if dispatcher_request_id:
+                resolve_write_verification(
+                    dispatcher_request_id,
+                    success,
+                    {"keyword": plan.keyword, "verified_bid": actual_bid, "target_bid": plan.target_bid},
+                )
             message = {
                 "api_response": "success" if api_success else failed_by_keyword.get(plan.keyword),
                 "verified_bid": actual_bid,
@@ -235,6 +451,13 @@ def apply_keyword_plans(
         except Exception as exc:
             response = {"error": str(exc)}
             verified = {}
+        dispatcher_request_id = str((response or {}).get("_dispatcher_ambiguous_request_id") or "")
+        if dispatcher_request_id:
+            resolve_write_verification(
+                dispatcher_request_id,
+                all(bool((verified.get(keyword) or {}).get("in_minus")) for keyword in disable_keywords),
+                {"keywords": disable_keywords, "verified": verified},
+            )
         for plan in disables:
             state = verified.get(plan.keyword) or {}
             success = bool(state.get("in_minus"))
@@ -286,6 +509,13 @@ def apply_recommendation_plan(
         response = set_recommendation_bid(token, plan)
         actual_bid = verify_recommendation_bid(token, plan, [int(x) for x in rules["verify_delays_seconds"]])
         success = actual_bid == plan.target_bid
+        dispatcher_request_id = str((response or {}).get("_dispatcher_ambiguous_request_id") or "")
+        if dispatcher_request_id:
+            resolve_write_verification(
+                dispatcher_request_id,
+                success,
+                {"verified_bid": actual_bid, "target_bid": plan.target_bid},
+            )
         message = {
             "api_response": response,
             "verified_bid": actual_bid,
@@ -319,6 +549,9 @@ def apply_recommendation_plan(
 
 __all__ = [
     "set_keyword_bids",
+    "set_experiment_keyword_bid",
+    "validate_experiment_keyword_write_lock",
+    "apply_experiment_keyword_bid",
     "set_keyword_minus",
     "set_recommendation_bid",
     "verify_keyword_bids",

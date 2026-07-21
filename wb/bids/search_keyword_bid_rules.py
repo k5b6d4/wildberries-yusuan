@@ -7,6 +7,7 @@ import sqlite3
 from typing import Any
 
 from wb.bids.bid_api import (
+    collect_keyword_rank_history,
     collect_keyword_stats,
     get_bid_recommendations,
     get_keyword_bids,
@@ -28,8 +29,11 @@ from wb.bids.bid_models import (
 from wb.storage.bid_sqlite_store import (
     daily_bid_action_count,
     keyword_bid_check_at,
+    keyword_experiment_locks,
     last_keyword_bid_action,
     log_bid_check,
+    log_keyword_rank_history,
+    normalize_keyword,
     recent_bid_action,
 )
 
@@ -87,6 +91,7 @@ def score_keywords(
         },
         "spend_no_order": {
             "p75": percentile([row["spend"] for row in rows if row["orders"] == 0], 0.75),
+            "p90": percentile([row["spend"] for row in rows if row["orders"] == 0], 0.90),
         },
         "recent_atb_rate": {
             "p25": percentile([row["recent_atb_rate"] for row in recent_base], 0.25),
@@ -306,18 +311,278 @@ def grade_target(
     }
 
 
-def should_disable_keyword(score_row: dict[str, Any], rules: dict[str, Any]) -> bool:
+def _rule_float(rules: dict[str, Any], key: str, default: float) -> float:
+    try:
+        return float(rules.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _rule_int(rules: dict[str, Any], key: str, default: int) -> int:
+    try:
+        return int(rules.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _metric_float(row: dict[str, Any], key: str) -> float:
+    try:
+        return float(row.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _metric_int(row: dict[str, Any], key: str) -> int:
+    try:
+        return int(row.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _mean(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return round(sum(values) / len(values), 2)
+
+
+def _spend_threshold(score_row: dict[str, Any], rules: dict[str, Any], rule_key: str, baseline_key: str, default: float) -> float:
+    configured = _rule_float(rules, rule_key, default)
+    baseline = (((score_row.get("baselines") or {}).get("spend_no_order") or {}).get(baseline_key))
+    try:
+        baseline_value = float(baseline)
+    except (TypeError, ValueError):
+        baseline_value = 0.0
+    return max(configured, baseline_value)
+
+
+def keyword_bid_history_profile(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    keyword: str,
+    now: datetime,
+    rules: dict[str, Any],
+) -> dict[str, Any]:
+    days = _rule_int(rules, "keyword_disable_history_days", _rule_int(rules, "max_history_days", 30))
+    since = (now - timedelta(days=max(1, days) - 1)).isoformat()
+    rows = db.execute(
+        """
+        SELECT current_bid, r50, r61, r76, checked_at
+        FROM bid_checks
+        WHERE campaign_id = ?
+          AND nm_id = ?
+          AND placement = 'search'
+          AND norm_query = ?
+          AND checked_at >= ?
+        """,
+        (campaign_id, nm_id, keyword, since),
+    ).fetchall()
+    bids: list[float] = []
+    r50s: list[float] = []
+    r61s: list[float] = []
+    r76s: list[float] = []
+    for row in rows:
+        for values, key in ((bids, "current_bid"), (r50s, "r50"), (r61s, "r61"), (r76s, "r76")):
+            value = row_value(row, key)
+            if isinstance(value, (int, float)):
+                values.append(float(value))
+
+    action_row = db.execute(
+        """
+        SELECT
+            COUNT(*) AS action_count,
+            SUM(CASE WHEN success = 'true' THEN 1 ELSE 0 END) AS success_action_count,
+            MIN(checked_at) AS first_action_at,
+            MAX(checked_at) AS last_action_at
+        FROM bid_actions
+        WHERE campaign_id = ?
+          AND nm_id = ?
+          AND placement = 'search'
+          AND norm_query = ?
+          AND checked_at >= ?
+        """,
+        (campaign_id, nm_id, keyword, since),
+    ).fetchone()
+    return {
+        "history_days": days,
+        "check_count": len(rows),
+        "avg_bid": _mean(bids),
+        "min_bid": min(bids) if bids else None,
+        "max_bid": max(bids) if bids else None,
+        "avg_r50": _mean(r50s),
+        "min_r50": min(r50s) if r50s else None,
+        "max_r50": max(r50s) if r50s else None,
+        "avg_r61": _mean(r61s),
+        "avg_r76": _mean(r76s),
+        "action_count": int(row_value(action_row, "action_count", 0) or 0),
+        "success_action_count": int(row_value(action_row, "success_action_count", 0) or 0),
+        "first_action_at": row_value(action_row, "first_action_at"),
+        "last_action_at": row_value(action_row, "last_action_at"),
+    }
+
+
+def keyword_disable_signal(
+    score_row: dict[str, Any],
+    rules: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+    bid_effect: dict[str, Any] | None = None,
+    bid_history: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     if not bool(rules.get("keyword_disable_enabled", False)):
-        return False
-    return (
-        score_row["grade"] == "E"
-        and score_row["views"] >= int(rules["keyword_disable_min_views"])
-        and score_row["clicks"] >= int(rules["keyword_disable_min_clicks"])
-        and score_row["atbs"] == 0
-        and score_row["orders"] == 0
-        and score_row["recent_atbs"] == 0
-        and score_row["recent_orders"] == 0
+        return None
+    if _metric_int(score_row, "orders") > 0:
+        return None
+
+    meta = meta or {}
+    bid_effect = bid_effect or {}
+    bid_history = bid_history or {}
+    grade = str(score_row.get("grade") or "")
+    score = _metric_float(score_row, "score")
+    views = _metric_int(score_row, "views")
+    clicks = _metric_int(score_row, "clicks")
+    atbs = _metric_int(score_row, "atbs")
+    spend = _metric_float(score_row, "spend")
+    recent_atbs = _metric_int(score_row, "recent_atbs")
+    recent_orders = _metric_int(score_row, "recent_orders")
+    high_spend = _spend_threshold(
+        score_row,
+        rules,
+        "keyword_disable_high_spend_min",
+        "p90",
+        220.0,
     )
+    medium_spend = _spend_threshold(
+        score_row,
+        rules,
+        "keyword_disable_medium_spend_min",
+        "p75",
+        125.0,
+    )
+    high_r50 = _rule_float(rules, "keyword_disable_high_r50_threshold", 440.0)
+    avg_r50 = bid_history.get("avg_r50")
+    current_r50 = meta.get("r50")
+    r50_is_high = any(
+        isinstance(value, (int, float)) and float(value) >= high_r50
+        for value in (avg_r50, current_r50)
+    )
+    success_actions = int(bid_history.get("success_action_count") or 0)
+
+    if (
+        grade == "E"
+        and clicks >= _rule_int(rules, "keyword_disable_e_min_clicks", 15)
+        and spend >= high_spend
+        and score <= _rule_float(rules, "keyword_disable_e_score_max", 30.0)
+    ):
+        return {
+            "reason": "auto_disable_E_high_spend_no_order",
+            "bypass_effect_lock": bool(rules.get("keyword_disable_e_bypass_observation_lock", True)),
+            "thresholds": {"high_spend": high_spend},
+        }
+    if (
+        grade == "E"
+        and clicks >= _rule_int(rules, "keyword_disable_e_min_clicks", 15)
+        and spend >= medium_spend
+        and recent_atbs == 0
+        and recent_orders == 0
+    ):
+        return {
+            "reason": "auto_disable_E_recent_no_cart_no_order",
+            "bypass_effect_lock": bool(rules.get("keyword_disable_e_bypass_observation_lock", True)),
+            "thresholds": {"medium_spend": medium_spend},
+        }
+    if (
+        grade == "E"
+        and views >= _rule_int(rules, "keyword_disable_min_views", 300)
+        and clicks >= _rule_int(rules, "keyword_disable_min_clicks", 20)
+        and atbs == 0
+        and recent_atbs == 0
+        and recent_orders == 0
+    ):
+        return {"reason": "auto_disable_E_no_cart_no_order", "bypass_effect_lock": False}
+    if (
+        grade in {"D", "E"}
+        and clicks >= _rule_int(rules, "keyword_disable_d_min_clicks", 20)
+        and spend >= high_spend
+        and recent_atbs == 0
+        and recent_orders == 0
+        and r50_is_high
+        and success_actions >= _rule_int(rules, "keyword_disable_high_r50_min_success_actions", 6)
+    ):
+        return {
+            "reason": "auto_disable_high_r50_wasted_spend",
+            "bypass_effect_lock": False,
+            "thresholds": {"high_spend": high_spend, "high_r50": high_r50},
+        }
+    if (
+        grade == "D"
+        and clicks >= _rule_int(rules, "keyword_disable_d_min_clicks", 20)
+        and spend >= high_spend
+        and recent_atbs == 0
+        and recent_orders == 0
+    ):
+        return {
+            "reason": "auto_disable_D_wasted_spend_after_observation",
+            "bypass_effect_lock": False,
+            "thresholds": {"high_spend": high_spend},
+        }
+    if (
+        grade == "C"
+        and clicks >= _rule_int(rules, "keyword_disable_c_min_clicks", 20)
+        and spend >= _rule_float(rules, "keyword_disable_c_high_spend_min", 500.0)
+        and recent_atbs == 0
+        and recent_orders == 0
+    ):
+        return {
+            "reason": "auto_disable_C_high_spend_recent_no_cart",
+            "bypass_effect_lock": False,
+            "thresholds": {"c_high_spend": _rule_float(rules, "keyword_disable_c_high_spend_min", 500.0)},
+        }
+    return None
+
+
+def should_disable_keyword(
+    score_row: dict[str, Any],
+    rules: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+    bid_effect: dict[str, Any] | None = None,
+    bid_history: dict[str, Any] | None = None,
+) -> bool:
+    return keyword_disable_signal(score_row, rules, meta, bid_effect, bid_history) is not None
+
+
+def zero_order_bid_cap_signal(
+    score_row: dict[str, Any],
+    rules: dict[str, Any],
+    meta: dict[str, Any],
+    bid_history: dict[str, Any],
+) -> dict[str, Any] | None:
+    if not bool(rules.get("keyword_zero_order_bid_cap_enabled", True)):
+        return None
+    if _metric_int(score_row, "orders") > 0:
+        return None
+    if str(score_row.get("grade") or "") not in {"C", "D", "E"}:
+        return None
+    if str(meta.get("band") or "") not in {"R61", "R76"}:
+        return None
+    if _metric_int(score_row, "clicks") < _rule_int(rules, "keyword_zero_order_bid_cap_min_clicks", 10):
+        return None
+    medium_spend = _spend_threshold(
+        score_row,
+        rules,
+        "keyword_zero_order_bid_cap_min_spend",
+        "p75",
+        125.0,
+    )
+    if _metric_float(score_row, "spend") < medium_spend:
+        return None
+    return {
+        "reason": "zero_order_R50_cap",
+        "thresholds": {"medium_spend": medium_spend},
+        "bid_history": {
+            "avg_r50": bid_history.get("avg_r50"),
+            "success_action_count": bid_history.get("success_action_count"),
+        },
+    }
 
 
 def normalize_keyword_for_match(value: Any) -> str:
@@ -585,6 +850,17 @@ def assess_bid_effect(
         result["lock_active"] = True
         result["reason"] = "effect_observation_0_6h"
         return result
+    if (
+        grade == "A"
+        and action_band == "R76"
+        and post_metrics["orders"] == 0
+        and post_metrics["atbs"] >= int(rules.get("keyword_effect_a_r76_cart_grace_min_atbs", 2))
+        and hours_since < float(thresholds["max_hours"])
+    ):
+        result["status"] = "pending_window"
+        result["lock_active"] = True
+        result["reason"] = "effect_A_R76_cart_conversion_grace_to_24h"
+        return result
     if hours_since < float(thresholds["formal_hours"]) and not strong_signal:
         result["status"] = "pending_window"
         result["lock_active"] = True
@@ -660,11 +936,18 @@ def keyword_plans_for_context(
     recent_start = now - timedelta(days=int(rules["recent_days"]) - 1)
     full_stats = collect_keyword_stats(token, ctx.campaign_id, ctx.nm_id, active, start, end)
     recent_stats = collect_keyword_stats(token, ctx.campaign_id, ctx.nm_id, active, recent_start, end)
+    try:
+        rank_history = collect_keyword_rank_history(token, ctx.campaign_id, ctx.nm_id, recent_start, end)
+        log_keyword_rank_history(db, ctx.campaign_id, ctx.nm_id, rank_history, now)
+    except Exception as exc:
+        print(f"{ctx.campaign_id}/{ctx.nm_id}: keyword rank history read failed: {exc}")
     scored, baselines = score_keywords(active, full_stats, recent_stats)
     atb_median = baselines.get("atb_rate", {}).get("p50")
     for row in scored.values():
         row["campaign_atb_median"] = atb_median
+        row["baselines"] = baselines
 
+    experiment_locks = keyword_experiment_locks(db, ctx.campaign_id, ctx.nm_id, now)
     plans: list[KeywordPlan] = []
     for keyword in sorted(active):
         score_row = scored[keyword]
@@ -672,6 +955,7 @@ def keyword_plans_for_context(
         current_bid = float(bid_row["bid"]) if bid_row and bid_row.get("bid") is not None else ctx.search_bid
         bid_source = "keyword" if bid_row else "search_default"
         target_bid, meta = grade_target(score_row, rec_by_keyword.get(keyword) or {}, base, current_bid, rules, now=now)
+        bid_history = keyword_bid_history_profile(db, ctx.campaign_id, ctx.nm_id, keyword, now, rules)
         decision = "hold"
         reason = meta["reason"]
         current_metrics = {k: score_row.get(k) for k in [
@@ -732,6 +1016,13 @@ def keyword_plans_for_context(
             "low_sample",
         }:
             reason += f"|{bid_effect.get('reason')}"
+        zero_order_cap = zero_order_bid_cap_signal(score_row, rules, meta, bid_history)
+        if zero_order_cap:
+            capped_target = target_for_band("R50", meta, rules)
+            if capped_target is not None and (target_bid is None or capped_target < target_bid):
+                target_bid = capped_target
+                meta["band"] = "R50"
+                reason += f"|{zero_order_cap['reason']}"
         delta = None if target_bid is None or current_bid is None else target_bid - current_bid
         effect_lock_active = bool(bid_effect.get("lock_active"))
         effect_lock_reason = str(bid_effect.get("reason") or "effect_observation_lock")
@@ -744,14 +1035,19 @@ def keyword_plans_for_context(
             effect_observation_phase,
         )
         mismatch_phrase = semantic_mismatch_phrase(keyword, rules)
-        if mismatch_phrase:
+        disable_signal = keyword_disable_signal(score_row, rules, meta, bid_effect, bid_history)
+        experiment_lock = experiment_locks.get(normalize_keyword(keyword))
+        if experiment_lock:
+            reason += f"|keyword_experiment_lock:{experiment_lock['test_id']}:{experiment_lock['status']}"
+            decision = "hold"
+        elif mismatch_phrase:
             decision = "disable"
             target_bid = None
             delta = None
             reason += f"|semantic_mismatch_force_disable:{mismatch_phrase}"
-        elif should_disable_keyword(score_row, rules):
-            reason += "|auto_disable_candidate"
-            if effect_lock_active:
+        elif disable_signal:
+            reason += f"|{disable_signal['reason']}"
+            if effect_lock_active and not bool(disable_signal.get("bypass_effect_lock", False)):
                 reason += f"|{effect_lock_reason}"
             elif daily_bid_action_count(
                 db,
@@ -838,7 +1134,20 @@ def keyword_plans_for_context(
             "daypart": meta.get("daypart"),
             "bid_source": bid_source,
             "bid_effect": bid_effect,
+            "bid_history": bid_history,
+            "disable_signal": disable_signal,
+            "zero_order_bid_cap": zero_order_cap,
             "semantic_mismatch_phrase": mismatch_phrase,
+            "experiment_lock": (
+                {
+                    "test_id": experiment_lock["test_id"],
+                    "status": experiment_lock["status"],
+                    "started_at": experiment_lock["started_at"],
+                    "expires_at": experiment_lock["expires_at"],
+                }
+                if experiment_lock
+                else None
+            ),
         }
         plans.append(
             KeywordPlan(
@@ -914,6 +1223,9 @@ __all__ = [
     "apply_daypart_band_limit",
     "grade_target",
     "should_disable_keyword",
+    "keyword_disable_signal",
+    "keyword_bid_history_profile",
+    "zero_order_bid_cap_signal",
     "semantic_mismatch_phrase",
     "score_bid_effect",
     "observation_thresholds",

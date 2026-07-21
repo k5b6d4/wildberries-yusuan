@@ -196,6 +196,18 @@ def record_verification(db: sqlite3.Connection, verification: ActionVerification
     return int(cursor.lastrowid)
 
 
+def set_action_request_status(db: sqlite3.Connection, action_request_id: int, status: str) -> None:
+    """Finalize the durable state of an already-recorded action request."""
+
+    with db:
+        cursor = db.execute(
+            "UPDATE action_requests SET status = ? WHERE id = ?",
+            (status, int(action_request_id)),
+        )
+    if cursor.rowcount != 1:
+        raise ValueError("action request does not exist")
+
+
 def as_payload(request: ActionRequest) -> dict[str, Any]:
     return asdict(request)
 
@@ -208,5 +220,6 @@ __all__ = [
     "record_action_request",
     "record_audit_event",
     "record_verification",
+    "set_action_request_status",
     "as_payload",
 ]
