@@ -80,6 +80,33 @@ def init_bid_db(root: Path) -> sqlite3.Connection:
     )
     db.execute(
         """
+        CREATE TABLE IF NOT EXISTS recommendation_bid_observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            action_id INTEGER NOT NULL UNIQUE,
+            campaign_id INTEGER NOT NULL,
+            nm_id INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('active', 'completed')),
+            mode TEXT NOT NULL CHECK (mode IN ('test', 'stabilization')),
+            started_at TEXT NOT NULL,
+            checkpoint_12_at TEXT NOT NULL,
+            checkpoint_24_at TEXT NOT NULL,
+            checkpoint_12_checked_at TEXT,
+            next_evaluation_at TEXT NOT NULL,
+            previous_bid REAL NOT NULL,
+            observed_bid REAL NOT NULL,
+            direction INTEGER NOT NULL,
+            baseline_stats_json TEXT NOT NULL,
+            latest_stats_json TEXT,
+            data_quality TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            extension_count INTEGER NOT NULL DEFAULT 0,
+            completed_at TEXT
+        )
+        """
+    )
+    db.execute(
+        """
         CREATE TABLE IF NOT EXISTS keyword_rank_history (
             campaign_id INTEGER NOT NULL,
             nm_id INTEGER NOT NULL,
@@ -177,6 +204,19 @@ def init_bid_db(root: Path) -> sqlite3.Connection:
     )
     db.execute(
         """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_recommendation_bid_observations_active_scope
+        ON recommendation_bid_observations(campaign_id, nm_id)
+        WHERE status = 'active'
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_recommendation_bid_observations_scope_started
+        ON recommendation_bid_observations(campaign_id, nm_id, started_at)
+        """
+    )
+    db.execute(
+        """
         CREATE INDEX IF NOT EXISTS idx_keyword_rank_history_keyword_date
         ON keyword_rank_history(campaign_id, nm_id, norm_query, stat_date)
         """
@@ -265,7 +305,7 @@ def log_bid_check(db: sqlite3.Connection, row: dict[str, Any]) -> None:
         )
 
 
-def log_bid_action(db: sqlite3.Connection, row: dict[str, Any]) -> None:
+def log_bid_action(db: sqlite3.Connection, row: dict[str, Any]) -> int:
     fields = [
         "action_date",
         "checked_at",
@@ -285,10 +325,206 @@ def log_bid_action(db: sqlite3.Connection, row: dict[str, Any]) -> None:
     ]
     placeholders = ", ".join("?" for _ in fields)
     with db:
-        db.execute(
+        cursor = db.execute(
             f"INSERT INTO bid_actions ({', '.join(fields)}) VALUES ({placeholders})",
             [row.get(field) for field in fields],
         )
+    return int(cursor.lastrowid)
+
+
+def active_recommendation_observation(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+) -> sqlite3.Row | None:
+    db.row_factory = sqlite3.Row
+    return db.execute(
+        """
+        SELECT *
+        FROM recommendation_bid_observations
+        WHERE campaign_id = ?
+          AND nm_id = ?
+          AND status = 'active'
+        ORDER BY started_at DESC, id DESC
+        LIMIT 1
+        """,
+        (int(campaign_id), int(nm_id)),
+    ).fetchone()
+
+
+def start_recommendation_observation(
+    db: sqlite3.Connection,
+    *,
+    action_id: int,
+    campaign_id: int,
+    nm_id: int,
+    mode: str,
+    started_at: datetime,
+    checkpoint_12_at: datetime,
+    checkpoint_24_at: datetime,
+    previous_bid: float,
+    observed_bid: float,
+    baseline_stats: dict[str, Any],
+    data_quality: str,
+    reason: str,
+) -> int:
+    direction = 1 if observed_bid > previous_bid else -1
+    with db:
+        cursor = db.execute(
+            """
+            INSERT INTO recommendation_bid_observations (
+                action_id, campaign_id, nm_id, status, mode, started_at,
+                checkpoint_12_at, checkpoint_24_at, next_evaluation_at,
+                previous_bid, observed_bid, direction, baseline_stats_json,
+                data_quality, decision, reason
+            ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'observing', ?)
+            """,
+            (
+                int(action_id),
+                int(campaign_id),
+                int(nm_id),
+                mode,
+                started_at.isoformat(timespec="seconds"),
+                checkpoint_12_at.isoformat(timespec="seconds"),
+                checkpoint_24_at.isoformat(timespec="seconds"),
+                checkpoint_12_at.isoformat(timespec="seconds"),
+                float(previous_bid),
+                float(observed_bid),
+                direction,
+                json.dumps(baseline_stats, ensure_ascii=False),
+                data_quality,
+                reason,
+            ),
+        )
+    return int(cursor.lastrowid)
+
+
+def update_recommendation_observation(
+    db: sqlite3.Connection,
+    observation_id: int,
+    *,
+    latest_stats: dict[str, Any],
+    data_quality: str,
+    decision: str,
+    reason: str,
+    checkpoint_12_checked_at: datetime | None = None,
+) -> None:
+    fields = [
+        "latest_stats_json = ?",
+        "data_quality = ?",
+        "decision = ?",
+        "reason = ?",
+    ]
+    values: list[Any] = [
+        json.dumps(latest_stats, ensure_ascii=False),
+        data_quality,
+        decision,
+        reason,
+    ]
+    if checkpoint_12_checked_at is not None:
+        fields.append("checkpoint_12_checked_at = ?")
+        values.append(checkpoint_12_checked_at.isoformat(timespec="seconds"))
+    values.append(int(observation_id))
+    with db:
+        db.execute(
+            f"UPDATE recommendation_bid_observations SET {', '.join(fields)} WHERE id = ?",
+            values,
+        )
+
+
+def extend_recommendation_observation(
+    db: sqlite3.Connection,
+    observation_id: int,
+    *,
+    checkpoint_24_at: datetime,
+    latest_stats: dict[str, Any],
+    data_quality: str,
+    reason: str,
+) -> None:
+    with db:
+        db.execute(
+            """
+            UPDATE recommendation_bid_observations
+            SET checkpoint_24_at = ?,
+                next_evaluation_at = ?,
+                latest_stats_json = ?,
+                data_quality = ?,
+                decision = 'extended',
+                reason = ?,
+                extension_count = extension_count + 1
+            WHERE id = ?
+            """,
+            (
+                checkpoint_24_at.isoformat(timespec="seconds"),
+                checkpoint_24_at.isoformat(timespec="seconds"),
+                json.dumps(latest_stats, ensure_ascii=False),
+                data_quality,
+                reason,
+                int(observation_id),
+            ),
+        )
+
+
+def complete_recommendation_observation(
+    db: sqlite3.Connection,
+    observation_id: int,
+    *,
+    completed_at: datetime,
+    latest_stats: dict[str, Any],
+    data_quality: str,
+    decision: str,
+    reason: str,
+) -> None:
+    with db:
+        db.execute(
+            """
+            UPDATE recommendation_bid_observations
+            SET status = 'completed',
+                completed_at = ?,
+                next_evaluation_at = ?,
+                latest_stats_json = ?,
+                data_quality = ?,
+                decision = ?,
+                reason = ?
+            WHERE id = ?
+            """,
+            (
+                completed_at.isoformat(timespec="seconds"),
+                completed_at.isoformat(timespec="seconds"),
+                json.dumps(latest_stats, ensure_ascii=False),
+                data_quality,
+                decision,
+                reason,
+                int(observation_id),
+            ),
+        )
+
+
+def search_bid_action_count_since(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    started_at: datetime,
+) -> int:
+    row = db.execute(
+        """
+        SELECT COUNT(*)
+        FROM bid_actions
+        WHERE rule_name = ?
+          AND campaign_id = ?
+          AND nm_id = ?
+          AND placement = 'search'
+          AND dry_run = 'false'
+          AND checked_at >= ?
+        """,
+        (
+            SEARCH_RULE_NAME,
+            int(campaign_id),
+            int(nm_id),
+            started_at.isoformat(timespec="seconds"),
+        ),
+    ).fetchone()
+    return int(row[0] or 0)
 
 
 def log_keyword_rank_history(
@@ -912,6 +1148,12 @@ __all__ = [
     "open_bid_db_readonly",
     "log_bid_check",
     "log_bid_action",
+    "active_recommendation_observation",
+    "start_recommendation_observation",
+    "update_recommendation_observation",
+    "extend_recommendation_observation",
+    "complete_recommendation_observation",
+    "search_bid_action_count_since",
     "log_keyword_rank_history",
     "latest_keyword_rank_history_row",
     "upsert_keyword_experiment_snapshot",

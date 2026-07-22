@@ -42,9 +42,9 @@ class ServiceBoundaryTests(unittest.TestCase):
         with patch("wb.services.bid_service.campaign_stats_summaries", side_effect=summaries):
             prefetched = bid_service._prefetch_recommendation_stats("token", contexts, bid_rules({}), now)
 
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertEqual({frozenset(campaign_ids) for campaign_ids, _, _ in calls}, {frozenset({1, 2})})
-        self.assertEqual(len(prefetched[1]), 2)
+        self.assertEqual(len(prefetched[1]), 3)
         self.assertEqual(set(prefetched[1]), set(prefetched[2]))
         self.assertEqual({row["views"] for row in prefetched[1].values()}, {1})
         self.assertEqual({row["views"] for row in prefetched[2].values()}, {2})

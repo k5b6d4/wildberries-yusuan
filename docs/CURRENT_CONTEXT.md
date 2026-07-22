@@ -118,8 +118,9 @@ Normal/high traffic: 09:00-00:00, including 20:00-23:00 evening peak.
 
 Recommendation placement is separate from search keyword bidding.
 The current goal is to discover a suitable recommendation bid, not to cap spend.
-recommendation_daily_change_limit = 0 disables live recommendation bid changes; set a positive value before allowing recommendation-placement writes.
+recommendation_daily_change_limit = 2, so each campaign/nm recommendation placement permits at most two live write attempts per day.
 recommendation_cooldown_seconds = 7200, so the same campaign/nm recommendation bid can change at most once every 2 hours.
+Successful recommendation writes now start a persistent 12h/24h observation window. Normal writes stay locked for 24 hours; the 12-hour checkpoint may only request a severe-deterioration rollback, and insufficient or confounded 24-hour samples extend by another 24 hours.
 Per-change step and maximum step still apply.
 Low-traffic guard still blocks automatic recommendation bid increases during 01:00-06:00; controlled decreases remain allowed.
 ```

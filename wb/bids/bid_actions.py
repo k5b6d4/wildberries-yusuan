@@ -20,6 +20,7 @@ from wb.bids.bid_models import (
     SEARCH_RULE_NAME,
     rub_from_kopecks,
 )
+from wb.bids.recommendation_observation import start_observation_after_write
 from wb.core.wb_api_client import ADVERT_API, request_json, resolve_write_verification
 from wb.storage.bid_sqlite_store import (
     get_keyword_experiment,
@@ -525,7 +526,7 @@ def apply_recommendation_plan(
     except Exception as exc:
         success = False
         message = {"error": str(exc), "reason": plan.reason}
-    log_bid_action(
+    action_id = log_bid_action(
         db,
         {
             "action_date": day,
@@ -545,6 +546,14 @@ def apply_recommendation_plan(
             "message": json.dumps(message, ensure_ascii=False),
         },
     )
+    if success and bool(rules.get("recommendation_observation_enabled", False)):
+        start_observation_after_write(
+            db,
+            action_id=action_id,
+            plan=plan,
+            rules=rules,
+            now=now,
+        )
 
 
 __all__ = [

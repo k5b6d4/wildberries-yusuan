@@ -1,3 +1,3 @@
 # Migrations
 
-Future SQLite migrations will live here. Phase 1 does not change the runtime database schema.
+SQLite migrations live here and are applied in numeric filename order. Runtime table creation in the local stores must remain compatible with these migrations.

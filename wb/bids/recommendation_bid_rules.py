@@ -13,7 +13,12 @@ from wb.bids.bid_models import (
     bid_daypart,
     round_to_5,
 )
+from wb.bids.recommendation_observation import (
+    observation_window_key,
+    recommendation_observation_plan,
+)
 from wb.storage.bid_sqlite_store import (
+    active_recommendation_observation,
     daily_bid_action_count,
     last_recommendation_action,
     log_bid_check,
@@ -51,6 +56,16 @@ def recommendation_plan_for_context(
     start, recent_start = recommendation_stats_windows(ctx, rules, now)
     history_key = (start.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"))
     recent_key = (recent_start.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"))
+    observation = (
+        active_recommendation_observation(db, ctx.campaign_id, ctx.nm_id)
+        if bool(rules.get("recommendation_observation_enabled", False))
+        else None
+    )
+    observation_key = (
+        observation_window_key(observation, now)
+        if observation is not None
+        else (now.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"))
+    )
     long_stats = (
         prefetched_stats[history_key]
         if prefetched_stats is not None and history_key in prefetched_stats
@@ -61,10 +76,25 @@ def recommendation_plan_for_context(
         if prefetched_stats is not None and recent_key in prefetched_stats
         else campaign_stats_summary(token, ctx.campaign_id, recent_start, now)
     )
+    observation_stats = (
+        prefetched_stats[observation_key]
+        if prefetched_stats is not None and observation_key in prefetched_stats
+        else campaign_stats_summary(
+            token,
+            ctx.campaign_id,
+            datetime.fromisoformat(observation_key[0]).replace(tzinfo=now.tzinfo),
+            now,
+        )
+    )
     stats = {
         "history": {"from": start.strftime("%Y-%m-%d"), "to": now.strftime("%Y-%m-%d"), "metrics": long_stats},
         "recent": {"from": recent_start.strftime("%Y-%m-%d"), "to": now.strftime("%Y-%m-%d"), "metrics": recent_stats},
         "stats_split": "not_validated",
+        "observation_source": {
+            "from": observation_key[0],
+            "to": observation_key[1],
+            "metrics": observation_stats,
+        },
     }
     daypart = bid_daypart(now, rules)
     stats["daypart"] = daypart
@@ -93,6 +123,18 @@ def recommendation_plan_for_context(
             None,
             "hold",
             "recommendation_daily_change_limit_disabled",
+            stats,
+        )
+
+    if observation is not None:
+        return recommendation_observation_plan(
+            ctx,
+            rules,
+            db,
+            observation,
+            now,
+            day,
+            observation_stats,
             stats,
         )
     if daily_bid_action_count(

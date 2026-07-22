@@ -19,12 +19,14 @@ class DbMigrationTests(unittest.TestCase):
         self.assertIn("004_runtime_indexes.sql", first)
         self.assertIn("005_keyword_experiment_snapshots.sql", first)
         self.assertIn("006_keyword_experiment_cooldown_locks.sql", first)
+        self.assertIn("007_recommendation_bid_observations.sql", first)
         self.assertEqual(second, [])
         versions = applied_versions(db)
         self.assertIn("003_action_audit.sql", versions)
         self.assertIn("004_runtime_indexes.sql", versions)
         self.assertIn("005_keyword_experiment_snapshots.sql", versions)
         self.assertIn("006_keyword_experiment_cooldown_locks.sql", versions)
+        self.assertIn("007_recommendation_bid_observations.sql", versions)
         tables = {
             row[0]
             for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
@@ -35,8 +37,10 @@ class DbMigrationTests(unittest.TestCase):
         }
         self.assertIn("keyword_experiment_snapshots", tables)
         self.assertIn("keyword_experiment_cooldown_locks", tables)
+        self.assertIn("recommendation_bid_observations", tables)
         self.assertIn("uq_keyword_experiment_snapshot_stat_date", indexes)
         self.assertIn("uq_keyword_experiment_cooldown_scope", indexes)
+        self.assertIn("uq_recommendation_bid_observations_active_scope", indexes)
         db.close()
 
     def test_migration_files_sorted(self) -> None:

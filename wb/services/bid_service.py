@@ -28,6 +28,7 @@ from wb.bids.recommendation_bid_rules import (
 )
 from wb.bids.search_keyword_bid_rules import keyword_plans_for_context, log_keyword_plans
 from wb.storage.bid_sqlite_store import log_bid_check
+from wb.storage.bid_sqlite_store import active_recommendation_observation
 
 
 def _prefetch_recommendation_stats(
@@ -35,6 +36,7 @@ def _prefetch_recommendation_stats(
     contexts: list[Any],
     rules: dict[str, Any],
     now: datetime,
+    db: sqlite3.Connection | None = None,
 ) -> dict[int, dict[tuple[str, str], dict[str, Any]]]:
     """Aggregate identical fullstats windows without changing bid decisions."""
 
@@ -42,7 +44,12 @@ def _prefetch_recommendation_stats(
     window_bounds: dict[tuple[str, str], tuple[datetime, datetime]] = {}
     for ctx in contexts:
         history_start, recent_start = recommendation_stats_windows(ctx, rules, now)
-        for start in (history_start, recent_start):
+        starts = [history_start, recent_start, now]
+        if db is not None and bool(rules.get("recommendation_observation_enabled", False)):
+            observation = active_recommendation_observation(db, ctx.campaign_id, ctx.nm_id)
+            if observation is not None:
+                starts.append(datetime.fromisoformat(str(observation["started_at"])))
+        for start in starts:
             key = (start.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"))
             grouped_ids[key].add(ctx.campaign_id)
             window_bounds.setdefault(key, (start, now))
@@ -81,7 +88,7 @@ def run_bid_check_once(
         and (ctx.advert.get("settings") or {}).get("placements", {}).get("recommendations")
     ]
     prefetched_recommendation_stats = (
-        _prefetch_recommendation_stats(token, recommendation_contexts, rules, now)
+        _prefetch_recommendation_stats(token, recommendation_contexts, rules, now, db)
         if run_recommendations and recommendation_contexts
         else {}
     )

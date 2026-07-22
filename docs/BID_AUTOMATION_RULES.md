@@ -376,10 +376,11 @@ Confirmed locally on 2026-06-30 for manual CPM campaigns:
 
 Use small controlled bid tests based on recommendation-placement performance. Do not chase search recommendation prices.
 
-- Recommendation placement is currently in conservative price-discovery mode. `recommendation_daily_change_limit = 0` disables live recommendation-placement bid changes; set a positive daily limit before allowing `--apply` to write recommendation bids.
+- Recommendation placement is currently in conservative price-discovery mode. The live runtime uses `recommendation_daily_change_limit = 2`; the safe example configuration keeps `0`, which disables recommendation-placement writes.
 - Each adjustment must be no more than `60 RUB` up or down.
 - Default adjustment step should be smaller than the maximum, for example `20-30 RUB`; use `60 RUB` only when evidence is strong.
 - Never change recommendation bid more often than every 2 hours.
+- A successful recommendation write opens a persistent observation window. Normal recommendation changes are blocked until the observation reaches a decision.
 - If data is weak or attribution is unclear, hold the bid rather than changing it.
 
 ### Recommendation Performance Inputs
@@ -442,10 +443,23 @@ Hold the bid when:
 - results are mixed, for example cart adds exist but no orders yet
 - a bid was changed within the cooldown window
 
+### Post-Change Observation
+
+- `0-12h`: lock the recommendation bid. Continue 30-minute reads and local logging, but do not make a normal price change.
+- `12h`: run a downside-only checkpoint. Keep observing when results improve, stay mixed, or lack sample. Permit only a rollback to the pre-change bid when deterioration is severe and the normal write guards allow it.
+- `12-24h`: keep the bid locked.
+- `24h`: formally keep, roll back, or extend the observation. An insufficient or low-quality sample extends the same observation by another 24 hours.
+- A successful rollback starts a 24-hour stabilization observation; it cannot immediately reverse back to the failed test price.
+- The 2-hour cooldown remains a secondary write guard. The observation lock takes precedence, so ordinary operation normally produces no more than one recommendation test per 24 hours.
+
+The 12-hour severe-deterioration checks use a minimum of 300 views or 10 clicks and require strong waste, CTR-collapse, or CPC-increase evidence before rollback. The 24-hour sample is sufficient when it has at least 500 views and 20 clicks, at least 2 cart adds, or an order.
+
+Because current campaign statistics are not placement-split, observation quality is at most `medium`. More than three live search-keyword writes during the recommendation observation, or an inactive campaign, marks the window `low`; low-quality windows extend instead of making an effect-based price decision.
+
 ### Guardrails
 
 - Per-change absolute limit: `60 RUB`.
-- Per-day change count limit: `0` disables live recommendation-placement bid changes; positive values cap same-day write attempts for the campaign/nm recommendation placement.
+- Per-day change count limit: the live runtime is `2`; `0` disables writes. The limit counts same-day live write attempts for the campaign/nm recommendation placement, including failed verification attempts.
 - Cooldown: 2 hours per campaign/nm recommendation placement.
 - Per-keyword/search bid automation must stay separate from recommendation-placement automation.
 - Do not use search keyword `R76` to raise recommendation-placement bids.

@@ -92,6 +92,25 @@ REQUIRED_BID_KEYS = {
     "recommendation_min_bid",
     "recommendation_cooldown_seconds",
     "recommendation_daily_change_limit",
+    "recommendation_observation_enabled",
+    "recommendation_observation_checkpoint_12_hours",
+    "recommendation_observation_checkpoint_24_hours",
+    "recommendation_observation_extension_hours",
+    "recommendation_observation_min_views_12h",
+    "recommendation_observation_min_clicks_12h",
+    "recommendation_observation_min_views_24h",
+    "recommendation_observation_min_clicks_24h",
+    "recommendation_observation_min_atbs_24h",
+    "recommendation_observation_max_search_actions",
+    "recommendation_observation_severe_min_spend",
+    "recommendation_observation_severe_spend_ratio",
+    "recommendation_observation_ctr_floor_ratio",
+    "recommendation_observation_cost_ratio",
+    "recommendation_observation_no_traffic_ratio",
+    "recommendation_observation_traffic_gain_ratio",
+    "recommendation_observation_traffic_loss_ratio",
+    "recommendation_observation_spend_saving_ratio",
+    "recommendation_observation_retention_ratio",
     "recent_days",
     "max_history_days",
     "verify_delays_seconds",
@@ -247,6 +266,42 @@ def validate_bid_automation(bid_automation: dict[str, Any]) -> None:
     _positive_int(bid_automation["recommendation_min_bid"], "bid_automation.recommendation_min_bid")
     _positive_int(bid_automation["recommendation_cooldown_seconds"], "bid_automation.recommendation_cooldown_seconds", allow_zero=True)
     _positive_int(bid_automation["recommendation_daily_change_limit"], "bid_automation.recommendation_daily_change_limit", allow_zero=True)
+    _require(
+        isinstance(bid_automation["recommendation_observation_enabled"], bool),
+        "bid_automation.recommendation_observation_enabled must be boolean",
+    )
+    for key in (
+        "recommendation_observation_checkpoint_12_hours",
+        "recommendation_observation_checkpoint_24_hours",
+        "recommendation_observation_extension_hours",
+    ):
+        _positive_number(bid_automation[key], f"bid_automation.{key}")
+    for key in (
+        "recommendation_observation_min_views_12h",
+        "recommendation_observation_min_clicks_12h",
+        "recommendation_observation_min_views_24h",
+        "recommendation_observation_min_clicks_24h",
+        "recommendation_observation_min_atbs_24h",
+        "recommendation_observation_max_search_actions",
+    ):
+        _positive_int(bid_automation[key], f"bid_automation.{key}", allow_zero=True)
+    for key in (
+        "recommendation_observation_severe_min_spend",
+        "recommendation_observation_severe_spend_ratio",
+        "recommendation_observation_ctr_floor_ratio",
+        "recommendation_observation_cost_ratio",
+        "recommendation_observation_no_traffic_ratio",
+        "recommendation_observation_traffic_gain_ratio",
+        "recommendation_observation_traffic_loss_ratio",
+        "recommendation_observation_spend_saving_ratio",
+        "recommendation_observation_retention_ratio",
+    ):
+        _positive_number(bid_automation[key], f"bid_automation.{key}", allow_zero=True)
+    _require(
+        bid_automation["recommendation_observation_checkpoint_12_hours"]
+        < bid_automation["recommendation_observation_checkpoint_24_hours"],
+        "recommendation observation 12h checkpoint must be before the 24h checkpoint",
+    )
     _positive_int(bid_automation["recent_days"], "bid_automation.recent_days")
     _positive_int(bid_automation["max_history_days"], "bid_automation.max_history_days")
     _require(isinstance(bid_automation["verify_delays_seconds"], list), "bid_automation.verify_delays_seconds must be a list")
