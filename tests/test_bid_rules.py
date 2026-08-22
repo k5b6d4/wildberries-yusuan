@@ -10,9 +10,11 @@ from wb.bids.search_keyword_bid_rules import (
     assess_bid_effect,
     early_adjustment_allowed,
     grade_target,
+    is_effect_hard_locked,
     keyword_disable_signal,
     keyword_plans_for_context,
     semantic_mismatch_phrase,
+    validate_effect_sample,
     zero_order_bid_cap_signal,
 )
 from wb.storage.bid_sqlite_store import daily_bid_action_count, init_bid_db, log_bid_action, recent_bid_action
@@ -61,6 +63,48 @@ class BidRuleTests(unittest.TestCase):
         self.assertIn("direct_recommendation", meta["reason"])
         self.assertNotIn("max_increase", meta["reason"])
 
+    def test_non_ab_keyword_does_not_chase_abnormal_recommendation(self) -> None:
+        score_row = {
+            "grade": "E",
+            "recent_orders": 0,
+            "orders": 0,
+            "atb_rate": 0,
+            "campaign_atb_median": 0,
+            "score": 20,
+        }
+        target, meta = grade_target(
+            score_row,
+            {"reachMin": {"bidKopecks": 400000}},
+            {},
+            current_bid=665,
+            rules=bid_rules({}),
+        )
+
+        self.assertEqual(target, 665)
+        self.assertIn("non_ab_high_bid_cap_1495", meta["reason"])
+        self.assertTrue(meta["non_ab_high_bid_cap"])
+
+    def test_non_ab_keyword_safety_downshifts_existing_abnormal_bid(self) -> None:
+        score_row = {
+            "grade": "D",
+            "recent_orders": 0,
+            "orders": 0,
+            "atb_rate": 0,
+            "campaign_atb_median": 0,
+            "score": 35,
+        }
+        target, meta = grade_target(
+            score_row,
+            {"reachMin": {"bidKopecks": 400000}},
+            {},
+            current_bid=4010,
+            rules=bid_rules({}),
+        )
+
+        self.assertEqual(target, 1495)
+        self.assertIn("non_ab_high_bid_cap_1495", meta["reason"])
+        self.assertTrue(meta["non_ab_high_bid_cap"])
+
     def test_grade_target_keeps_ordinary_b_on_r61_under_strict_score_control(self) -> None:
         score_row = {
             "grade": "B",
@@ -81,7 +125,7 @@ class BidRuleTests(unittest.TestCase):
         self.assertEqual(target, 710)
         self.assertEqual(meta["band"], "R61")
 
-    def test_low_traffic_caps_a_from_r76_to_r61(self) -> None:
+    def test_low_traffic_does_not_rewrite_a_from_r76_to_r61(self) -> None:
         score_row = {
             "grade": "A",
             "recent_orders": 2,
@@ -98,10 +142,10 @@ class BidRuleTests(unittest.TestCase):
 
         target, meta = grade_target(score_row, rec, {}, current_bid=1000, rules=bid_rules({}), now=now)
 
-        self.assertEqual(target, 880)
-        self.assertEqual(meta["band"], "R61")
+        self.assertEqual(target, 1510)
+        self.assertEqual(meta["band"], "R76")
         self.assertEqual(meta["pre_daypart_band"], "R76")
-        self.assertIn("daypart_low_traffic_cap_R76_to_R61", meta["reason"])
+        self.assertNotIn("daypart_low_traffic_cap", meta["reason"])
 
     def test_transition_caps_strong_b_from_r76_to_r61(self) -> None:
         score_row = {
@@ -145,6 +189,175 @@ class BidRuleTests(unittest.TestCase):
         self.assertEqual(target, 1510)
         self.assertEqual(meta["band"], "R76")
         self.assertNotIn("daypart_transition", meta["reason"])
+
+    def test_search_low_traffic_holds_increase_without_consuming_write_count(self) -> None:
+        now = datetime(2026, 7, 3, 2, tzinfo=timezone.utc)
+        keyword = "keyword"
+        ctx = CampaignContext(37073953, "search", "search", {}, 123, 9, 1000, 500)
+        stats = {keyword: {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "shks": 5, "spend": 1000}}
+        recommendations = {
+            "base": {},
+            "norm_queries": {keyword: {
+                "reachMin": {"bidKopecks": 50000},
+                "reachMedium": {"bidKopecks": 87000},
+                "reachMax": {"bidKopecks": 150000},
+            }},
+        }
+        with TemporaryDirectory() as tmp:
+            db = init_bid_db(Path(tmp))
+            with (
+                patch("wb.bids.search_keyword_bid_rules.get_normquery_list", return_value=({keyword}, set())),
+                patch("wb.bids.search_keyword_bid_rules.get_keyword_bids", return_value={keyword: {"bid": 1000}}),
+                patch("wb.bids.search_keyword_bid_rules.get_bid_recommendations", return_value=recommendations),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_stats", return_value=stats),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_daily_metrics", return_value=[]),
+            ):
+                plan = keyword_plans_for_context("token", ctx, bid_rules({}), db, now, "2026-07-03")[0]
+            writes = daily_bid_action_count(db, "search_keyword_bid_1.0", "2026-07-03", 37073953, 123, "search", keyword)
+            db.close()
+
+        self.assertEqual(plan.decision, "hold")
+        self.assertIn("daypart_low_traffic_no_increase", plan.reason)
+        self.assertEqual(writes, 0)
+
+    def test_effect_downshift_is_still_allowed_during_low_traffic(self) -> None:
+        now = datetime(2026, 7, 3, 2, tzinfo=timezone.utc)
+        keyword = "keyword"
+        ctx = CampaignContext(37073953, "search", "search", {}, 123, 9, 1000, 500)
+        stats = {keyword: {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "shks": 5, "spend": 1000}}
+        recommendations = {
+            "base": {},
+            "norm_queries": {keyword: {
+                "reachMin": {"bidKopecks": 50000},
+                "reachMedium": {"bidKopecks": 87000},
+                "reachMax": {"bidKopecks": 150000},
+            }},
+        }
+        with TemporaryDirectory() as tmp:
+            db = init_bid_db(Path(tmp))
+            with (
+                patch("wb.bids.search_keyword_bid_rules.get_normquery_list", return_value=({keyword}, set())),
+                patch("wb.bids.search_keyword_bid_rules.get_keyword_bids", return_value={keyword: {"bid": 1000}}),
+                patch("wb.bids.search_keyword_bid_rules.get_bid_recommendations", return_value=recommendations),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_stats", return_value=stats),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_daily_metrics", return_value=[]),
+                patch("wb.bids.search_keyword_bid_rules.assess_bid_effect", return_value={
+                    "status": "downshift",
+                    "target_band_override": "R61",
+                    "reason": "effect_downshift_A_R76_to_R61",
+                    "lock_active": False,
+                }),
+            ):
+                plan = keyword_plans_for_context("token", ctx, bid_rules({}), db, now, "2026-07-03")[0]
+            db.close()
+
+        self.assertEqual(plan.decision, "change")
+        self.assertEqual(plan.target_bid, 880)
+        self.assertIn("effect_downshift_A_R76_to_R61", plan.reason)
+
+    def test_daypart_action_cannot_restore_price_when_period_ends(self) -> None:
+        now = datetime(2026, 7, 3, 6, 5, tzinfo=timezone.utc)
+        effect = assess_bid_effect(
+            {
+                "id": 17,
+                "checked_at": (now - timedelta(hours=4)).isoformat(),
+                "previous_bid": 1700,
+                "new_bid": 780,
+                "message": '{"reason":"daypart_low_traffic_cap_R76_to_R61"}',
+            },
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000},
+            "R61",
+            {"views": 1010, "clicks": 101, "atbs": 20, "orders": 5, "spend": 1010},
+            "A", "R76", 780, 1715, bid_rules({}), now,
+        )
+
+        self.assertEqual(effect["status"], "lockout")
+        self.assertEqual(effect["reason"], "daypart_action_observation_lock")
+
+    def test_inconclusive_effect_is_a_hard_lock_before_early_adjustment(self) -> None:
+        now = datetime(2026, 8, 5, 18, 30, tzinfo=timezone.utc)
+        keyword = "keyword"
+        ctx = CampaignContext(37073953, "search", "search", {}, 123, 9, 580, 500)
+        score_row = {
+            "keyword": keyword,
+            "views": 1000,
+            "clicks": 40,
+            "atbs": 4,
+            "orders": 1,
+            "shks": 1,
+            "spend": 200,
+            "recent_clicks": 15,
+            "recent_atbs": 2,
+            "recent_orders": 1,
+            "recent_spend": 80,
+            "grade": "B",
+            "score": 65,
+        }
+        hard_effect = {
+            "status": "inconclusive_hold",
+            "lock_active": True,
+            "observation_phase": "48h_plus",
+            "hours_since_action": 48.3,
+            "reason": "effect_invalid_sample_48h_inconclusive_hold",
+            "data_quality": {"status": "window_mismatch"},
+        }
+        meta = {
+            "reason": "B_keep",
+            "band": "R61",
+            "r50": 500,
+            "r61": 790,
+            "r76": 1000,
+            "pre_daypart_band": "R61",
+            "daypart": {"period": "normal"},
+        }
+        with TemporaryDirectory() as tmp:
+            db = init_bid_db(Path(tmp))
+            with (
+                patch("wb.bids.search_keyword_bid_rules.get_normquery_list", return_value=({keyword}, set())),
+                patch("wb.bids.search_keyword_bid_rules.get_keyword_bids", return_value={keyword: {"bid": 580}}),
+                patch("wb.bids.search_keyword_bid_rules.get_bid_recommendations", return_value={"base": {}, "norm_queries": {}}),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_stats", return_value={keyword: {}}),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_daily_metrics", return_value=[]),
+                patch("wb.bids.search_keyword_bid_rules.score_keywords", return_value=({keyword: score_row}, {})),
+                patch("wb.bids.search_keyword_bid_rules.grade_target", return_value=(795, meta)),
+                patch("wb.bids.search_keyword_bid_rules.assess_bid_effect", return_value=hard_effect),
+                patch("wb.bids.search_keyword_bid_rules.keyword_disable_signal", return_value=None),
+                patch("wb.bids.search_keyword_bid_rules.zero_order_bid_cap_signal", return_value=None),
+                patch("wb.bids.search_keyword_bid_rules.semantic_mismatch_phrase", return_value=None),
+            ):
+                plan = keyword_plans_for_context("token", ctx, bid_rules({}), db, now, "2026-08-05")[0]
+            db.close()
+
+        self.assertEqual(plan.current_bid, 580)
+        self.assertEqual(plan.target_bid, 795)
+        self.assertEqual(plan.delta, 215)
+        self.assertEqual(plan.decision, "hold")
+        self.assertIn("effect_invalid_sample_48h_inconclusive_hold", plan.reason)
+        self.assertIn("effect_hard_lock:inconclusive_hold", plan.reason)
+        self.assertNotIn("early_adjustment", plan.reason)
+
+    def test_effect_hard_lock_is_phase_independent_and_keeps_pending_behavior(self) -> None:
+        for phase in ("0_6h", "6_12h", "12_24h", "24_48h", "48h_plus"):
+            self.assertTrue(
+                is_effect_hard_locked(
+                    {
+                        "status": "inconclusive_hold",
+                        "lock_active": True,
+                        "observation_phase": phase,
+                        "data_quality": {"status": "funnel_inconsistent"},
+                    }
+                )
+            )
+        for status in (
+            "invalid_sample",
+            "missing_action_snapshot",
+            "window_mismatch",
+            "counter_regression",
+            "funnel_inconsistent",
+        ):
+            self.assertTrue(is_effect_hard_locked({"status": status}))
+        self.assertFalse(is_effect_hard_locked({"status": "pending_window", "lock_active": True}))
+        self.assertFalse(is_effect_hard_locked({"status": "effective", "lock_active": False}))
 
     def test_recommendation_low_traffic_blocks_automatic_increase(self) -> None:
         now = datetime(2026, 7, 3, 2, tzinfo=timezone.utc)
@@ -379,7 +592,7 @@ class BidRuleTests(unittest.TestCase):
                     },
                 ),
                 patch("wb.bids.search_keyword_bid_rules.collect_keyword_stats", return_value=stats),
-                patch("wb.bids.search_keyword_bid_rules.collect_keyword_rank_history", return_value=[]),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_daily_metrics", return_value=[]),
             ):
                 plans = keyword_plans_for_context(
                     "token",
@@ -654,7 +867,7 @@ class BidRuleTests(unittest.TestCase):
         self.assertEqual(pending["status"], "pending_window")
         self.assertEqual(pending["observation_phase"], "6_12h")
         self.assertTrue(pending["lock_active"])
-        self.assertEqual(strong["status"], "effective")
+        self.assertEqual(strong["status"], "provisional_positive")
         self.assertFalse(strong["lock_active"])
 
     def test_post_action_after_twelve_hours_evaluates_with_min_clicks(self) -> None:
@@ -677,7 +890,7 @@ class BidRuleTests(unittest.TestCase):
         self.assertEqual(effect["status"], "neutral")
         self.assertFalse(effect["lock_active"])
 
-    def test_post_action_after_twenty_four_hours_low_sample_releases_lock(self) -> None:
+    def test_post_action_after_twenty_four_hours_low_sample_waits_to_48h(self) -> None:
         now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
         action = {"id": 14, "checked_at": (now - timedelta(hours=30)).isoformat(), "previous_bid": 585, "new_bid": 1510, "message": "{}"}
         effect = assess_bid_effect(
@@ -693,10 +906,76 @@ class BidRuleTests(unittest.TestCase):
             now,
         )
 
-        self.assertEqual(effect["status"], "low_sample")
-        self.assertEqual(effect["observation_phase"], "24h_plus")
-        self.assertFalse(effect["lock_active"])
-        self.assertEqual(effect["reason"], "effect_low_sample_release")
+        self.assertEqual(effect["status"], "pending_window")
+        self.assertEqual(effect["observation_phase"], "24_48h")
+        self.assertTrue(effect["lock_active"])
+        self.assertEqual(effect["reason"], "effect_low_sample_wait_to_48h")
+
+    def test_post_action_low_sample_at_48h_becomes_inconclusive_hold(self) -> None:
+        now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
+        effect = assess_bid_effect(
+            {"id": 14, "checked_at": (now - timedelta(hours=49)).isoformat(), "previous_bid": 585, "new_bid": 1510, "message": "{}"},
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000},
+            "R76",
+            {"views": 1050, "clicks": 103, "atbs": 20, "orders": 5, "spend": 1060},
+            "A",
+            "R76",
+            1510,
+            1510,
+            bid_rules({}),
+            now,
+        )
+
+        self.assertEqual(effect["status"], "inconclusive_hold")
+        self.assertTrue(effect["lock_active"])
+        self.assertEqual(effect["reason"], "effect_low_sample_48h_inconclusive_hold")
+
+    def test_effect_sample_rejects_historical_funnel_contradictions(self) -> None:
+        quality = validate_effect_sample(
+            {"views": 1016, "clicks": 117, "atbs": 30, "orders": 7, "spend": 1100},
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000},
+        )
+
+        self.assertFalse(quality["valid"])
+        self.assertEqual(quality["status"], "funnel_inconsistent")
+        self.assertIn("clicks_gt_views", quality["errors"][0]["fields"])
+
+    def test_invalid_effect_sample_never_receives_an_effect_score(self) -> None:
+        now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)
+        effect = assess_bid_effect(
+            {"id": 18, "checked_at": (now - timedelta(hours=30)).isoformat(), "previous_bid": 500, "new_bid": 900, "message": "{}"},
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000},
+            "R76",
+            {"views": 1010, "clicks": 120, "atbs": 21, "orders": 5, "spend": 1100},
+            "A", "R76", 900, 1500, bid_rules({}), now,
+        )
+
+        self.assertEqual(effect["status"], "invalid_sample")
+        self.assertEqual(effect["data_quality"]["status"], "funnel_inconsistent")
+        self.assertTrue(effect["lock_active"])
+        self.assertNotIn("score", effect)
+
+    def test_effect_sample_rejects_counter_regression_and_window_mismatch(self) -> None:
+        quality = validate_effect_sample(
+            {"views": 990, "clicks": 101, "atbs": 20, "orders": 5, "spend": 999.90},
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 1000},
+            {"history": {"from": "2026-06-01", "to": "2026-07-01"}},
+            {"from": "2026-06-02", "to": "2026-07-02"},
+        )
+
+        self.assertFalse(quality["valid"])
+        self.assertEqual(quality["status"], "window_mismatch")
+        error_codes = [error["code"] for error in quality["errors"]]
+        self.assertIn("window_mismatch", error_codes)
+        self.assertIn("counter_regression", error_codes)
+
+    def test_effect_sample_allows_five_kopeck_spend_rounding(self) -> None:
+        quality = validate_effect_sample(
+            {"views": 1010, "clicks": 101, "atbs": 20, "orders": 5, "spend": 99.96},
+            {"views": 1000, "clicks": 100, "atbs": 20, "orders": 5, "spend": 100.00},
+        )
+
+        self.assertTrue(quality["valid"])
 
     def test_c_r61_without_cart_adds_downshifts_to_r50(self) -> None:
         now = datetime(2026, 7, 2, 12, tzinfo=timezone.utc)

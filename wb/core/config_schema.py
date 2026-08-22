@@ -53,6 +53,21 @@ OPTIONAL_BID_OBSERVATION_KEYS = {
     "keyword_effect_strong_clicks",
     "keyword_early_adjustment_initial_min_delta",
     "keyword_early_adjustment_initial_min_pct",
+    "keyword_effect_inconclusive_hours",
+    "keyword_legacy_rebaseline_batch_size",
+    "keyword_non_ab_high_bid_threshold",
+}
+
+OPTIONAL_KEYWORD_SPLIT_LIMIT_KEYS = {
+    "keyword_daily_normal_change_limit",
+    "keyword_daily_safety_change_limit",
+    "keyword_daily_hard_write_limit",
+}
+
+OPTIONAL_RECOMMENDATION_OBSERVATION_LIMIT_KEYS = {
+    "recommendation_observation_max_total_hours",
+    "recommendation_observation_max_extensions",
+    "recommendation_observation_retest_cooldown_hours",
 }
 
 REQUIRED_BID_KEYS = {
@@ -224,9 +239,34 @@ def validate_bid_automation(bid_automation: dict[str, Any]) -> None:
         "bid_automation.dayparting_recommendation_low_traffic_no_increase must be boolean",
     )
     _positive_int(bid_automation["keyword_min_bid"], "bid_automation.keyword_min_bid")
+    if "keyword_non_ab_high_bid_threshold" in bid_automation:
+        _positive_int(
+            bid_automation["keyword_non_ab_high_bid_threshold"],
+            "bid_automation.keyword_non_ab_high_bid_threshold",
+        )
     _positive_int(bid_automation["keyword_min_views_to_change"], "bid_automation.keyword_min_views_to_change", allow_zero=True)
     _positive_int(bid_automation["keyword_cooldown_seconds"], "bid_automation.keyword_cooldown_seconds", allow_zero=True)
     _positive_int(bid_automation["keyword_daily_change_limit"], "bid_automation.keyword_daily_change_limit", allow_zero=True)
+    configured_split_limits = OPTIONAL_KEYWORD_SPLIT_LIMIT_KEYS & set(bid_automation)
+    if configured_split_limits:
+        missing_split_limits = OPTIONAL_KEYWORD_SPLIT_LIMIT_KEYS - set(bid_automation)
+        _require(
+            not missing_split_limits,
+            "bid_automation split keyword limits must be configured together: "
+            + ", ".join(sorted(missing_split_limits)),
+        )
+        for key in sorted(OPTIONAL_KEYWORD_SPLIT_LIMIT_KEYS):
+            _positive_int(bid_automation[key], f"bid_automation.{key}", allow_zero=True)
+        _require(
+            bid_automation["keyword_daily_hard_write_limit"]
+            >= bid_automation["keyword_daily_normal_change_limit"],
+            "bid_automation.keyword_daily_hard_write_limit must be >= normal limit",
+        )
+        _require(
+            bid_automation["keyword_daily_hard_write_limit"]
+            >= bid_automation["keyword_daily_safety_change_limit"],
+            "bid_automation.keyword_daily_hard_write_limit must be >= safety limit",
+        )
     _positive_number(bid_automation["keyword_early_adjustment_min_delta"], "bid_automation.keyword_early_adjustment_min_delta", allow_zero=True)
     _positive_number(bid_automation["keyword_early_adjustment_min_pct"], "bid_automation.keyword_early_adjustment_min_pct", allow_zero=True)
     _positive_number(bid_automation["keyword_min_delta_to_change"], "bid_automation.keyword_min_delta_to_change", allow_zero=True)
@@ -240,7 +280,7 @@ def validate_bid_automation(bid_automation: dict[str, Any]) -> None:
     for key in OPTIONAL_BID_OBSERVATION_KEYS:
         if key not in bid_automation:
             continue
-        if key == "keyword_effect_strong_clicks":
+        if key in {"keyword_effect_strong_clicks", "keyword_legacy_rebaseline_batch_size"}:
             _positive_int(bid_automation[key], f"bid_automation.{key}", allow_zero=True)
         else:
             _positive_number(bid_automation[key], f"bid_automation.{key}", allow_zero=True)
@@ -276,6 +316,19 @@ def validate_bid_automation(bid_automation: dict[str, Any]) -> None:
         "recommendation_observation_extension_hours",
     ):
         _positive_number(bid_automation[key], f"bid_automation.{key}")
+    for key in sorted(OPTIONAL_RECOMMENDATION_OBSERVATION_LIMIT_KEYS):
+        if key not in bid_automation:
+            continue
+        if key == "recommendation_observation_max_extensions":
+            _positive_int(bid_automation[key], f"bid_automation.{key}", allow_zero=True)
+        else:
+            _positive_number(bid_automation[key], f"bid_automation.{key}", allow_zero=True)
+    if "recommendation_observation_max_total_hours" in bid_automation:
+        _require(
+            bid_automation["recommendation_observation_max_total_hours"]
+            >= bid_automation["recommendation_observation_checkpoint_24_hours"],
+            "recommendation observation max duration must be >= the 24h checkpoint",
+        )
     for key in (
         "recommendation_observation_min_views_12h",
         "recommendation_observation_min_clicks_12h",
@@ -321,6 +374,11 @@ def validate_campaigns(campaigns: list[Any]) -> None:
         _require(isinstance(campaign.get("auto_start_zero_budget"), bool), f"campaigns[{index}].auto_start_zero_budget must be boolean")
         if "enabled" in campaign:
             _require(isinstance(campaign["enabled"], bool), f"campaigns[{index}].enabled must be boolean")
+        if "bid_recommendations_enabled" in campaign:
+            _require(
+                isinstance(campaign["bid_recommendations_enabled"], bool),
+                f"campaigns[{index}].bid_recommendations_enabled must be boolean",
+            )
         if "spend_share_lt_pct" in campaign:
             _positive_number(campaign["spend_share_lt_pct"], f"campaigns[{index}].spend_share_lt_pct")
 

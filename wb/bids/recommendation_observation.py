@@ -15,9 +15,12 @@ from wb.bids.bid_models import (
 )
 from wb.storage.bid_sqlite_store import (
     active_recommendation_observation,
+    active_recommendation_observations,
+    complete_expired_recommendation_observation,
     complete_recommendation_observation,
     daily_bid_action_count,
     extend_recommendation_observation,
+    latest_recommendation_observation,
     recent_bid_action,
     search_bid_action_count_since,
     start_recommendation_observation,
@@ -25,6 +28,68 @@ from wb.storage.bid_sqlite_store import (
 )
 
 METRIC_KEYS = ("views", "clicks", "atbs", "orders", "shks", "spend")
+
+
+def _parse_observation_time(value: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _align_observation_time(value: datetime | None, now: datetime) -> datetime | None:
+    if value is None or value.tzinfo is not None or now.tzinfo is None:
+        return value
+    return value.replace(tzinfo=now.tzinfo)
+
+
+def sweep_expired_recommendation_observations(
+    db: sqlite3.Connection,
+    rules: dict[str, Any],
+    now: datetime,
+    *,
+    valid_scopes: set[tuple[int, int]] | None = None,
+    inspected_campaign_ids: set[int] | None = None,
+) -> list[int]:
+    """Idempotently close expired test observations that cannot be evaluated.
+
+    This is deliberately local-only: it scans persisted observations even when
+    no active campaign context exists and changes only their terminal state.
+    ``valid_scopes`` is populated by the bid service after its current campaign
+    status read. A campaign outside ``inspected_campaign_ids`` is not treated
+    as unavailable merely because this invocation filtered it out.
+    """
+
+    max_total_hours = float(rules["recommendation_observation_max_total_hours"])
+    closed: list[int] = []
+    for observation in active_recommendation_observations(db):
+        if str(observation["mode"]) != "test":
+            continue
+        started_at = _align_observation_time(_parse_observation_time(observation["started_at"]), now)
+        next_evaluation_at = _align_observation_time(
+            _parse_observation_time(observation["next_evaluation_at"]), now
+        )
+        elapsed_hours = (
+            (now - started_at).total_seconds() / 3600
+            if started_at is not None
+            else max_total_hours
+        )
+        scope = (int(observation["campaign_id"]), int(observation["nm_id"]))
+        max_duration_expired = elapsed_hours >= max_total_hours
+        next_evaluation_expired = next_evaluation_at is not None and next_evaluation_at <= now
+        inspected = inspected_campaign_ids is not None and scope[0] in inspected_campaign_ids
+        cannot_continue = inspected and valid_scopes is not None and scope not in valid_scopes
+        if not max_duration_expired and not (next_evaluation_expired and cannot_continue):
+            continue
+        if complete_expired_recommendation_observation(
+            db,
+            int(observation["id"]),
+            completed_at=now,
+            decision="inconclusive_hold",
+            reason="inactive_campaign_observation_expired",
+        ):
+            closed.append(int(observation["id"]))
+    return closed
 
 
 def _metrics(value: Any) -> dict[str, float]:
@@ -287,6 +352,55 @@ def _severe_deterioration(evaluation: dict[str, Any], rules: dict[str, Any]) -> 
     return wasted_clicks or ctr_collapse or cost_spike
 
 
+def _complete_inconclusive(
+    db: sqlite3.Connection,
+    ctx: CampaignContext,
+    observation: sqlite3.Row,
+    now: datetime,
+    evaluation: dict[str, Any],
+    quality: str,
+    stats: dict[str, Any],
+) -> RecommendationPlan:
+    reason = "recommendation_observation_max_duration_inconclusive"
+    complete_recommendation_observation(
+        db,
+        int(observation["id"]),
+        completed_at=now,
+        latest_stats=evaluation,
+        data_quality=quality,
+        decision="inconclusive_hold",
+        reason=reason,
+    )
+    return _hold(ctx, reason, stats)
+
+
+def inconclusive_retest_block_reason(
+    db: sqlite3.Connection,
+    ctx: CampaignContext,
+    rules: dict[str, Any],
+    now: datetime,
+) -> str | None:
+    latest = latest_recommendation_observation(db, ctx.campaign_id, ctx.nm_id)
+    if latest is None or str(latest["reason"] or "") != "recommendation_observation_max_duration_inconclusive":
+        return None
+    completed_at_raw = str(latest["completed_at"] or "")
+    if not completed_at_raw:
+        return "recommendation_observation_inconclusive_retest_cooldown"
+    completed_at = datetime.fromisoformat(completed_at_raw)
+    recovered = (
+        str(latest["data_quality"] or "") == "low"
+        and ctx.status == STATUS_ACTIVE
+        and search_bid_action_count_since(db, ctx.campaign_id, ctx.nm_id, completed_at)
+        <= int(rules["recommendation_observation_max_search_actions"])
+    )
+    if recovered:
+        return None
+    cooldown = timedelta(hours=float(rules["recommendation_observation_retest_cooldown_hours"]))
+    if now - completed_at < cooldown:
+        return "recommendation_observation_inconclusive_retest_cooldown"
+    return None
+
+
 def recommendation_observation_plan(
     ctx: CampaignContext,
     rules: dict[str, Any],
@@ -314,6 +428,12 @@ def recommendation_observation_plan(
             reason="recommendation_observation_external_bid_change",
         )
         return _hold(ctx, "recommendation_observation_external_bid_change", stats)
+
+    max_total_hours = float(rules["recommendation_observation_max_total_hours"])
+    max_extensions = int(rules["recommendation_observation_max_extensions"])
+    elapsed_total_hours = max(0.0, (now - started_at).total_seconds() / 3600)
+    if str(observation["mode"]) == "test" and elapsed_total_hours >= max_total_hours:
+        return _complete_inconclusive(db, ctx, observation, now, evaluation, quality, stats)
 
     if now < checkpoint_12:
         update_recommendation_observation(
@@ -355,7 +475,14 @@ def recommendation_observation_plan(
         return _rollback(ctx, observation, pending_reason, stats)
 
     if now < checkpoint_24:
-        return _hold(ctx, "recommendation_observation_locked_until_24h", stats)
+        extension_count = int(observation["extension_count"] or 0)
+        if extension_count >= 2:
+            reason = "recommendation_observation_extended_to_72h"
+        elif extension_count == 1:
+            reason = "recommendation_observation_extended_to_48h"
+        else:
+            reason = "recommendation_observation_locked_until_24h"
+        return _hold(ctx, reason, stats)
 
     if str(observation["mode"]) == "stabilization":
         complete_recommendation_observation(
@@ -379,12 +506,13 @@ def recommendation_observation_plan(
         or post["orders"] >= 1
     )
     if quality == "low" or not enough_sample:
-        next_checkpoint = now + timedelta(hours=float(rules["recommendation_observation_extension_hours"]))
-        reason = (
-            "recommendation_observation_24h_low_quality_extended"
-            if quality == "low"
-            else "recommendation_observation_24h_insufficient_sample_extended"
-        )
+        extension_count = int(observation["extension_count"] or 0)
+        if extension_count >= max_extensions:
+            return _complete_inconclusive(db, ctx, observation, now, evaluation, quality, stats)
+        extension_number = extension_count + 1
+        target_hour = min(24 * (extension_number + 1), int(max_total_hours))
+        next_checkpoint = started_at + timedelta(hours=target_hour)
+        reason = f"recommendation_observation_extended_to_{target_hour}h"
         extend_recommendation_observation(
             db,
             int(observation["id"]),
@@ -468,16 +596,22 @@ def recommendation_observation_plan(
         )
         return _hold(ctx, "recommendation_observation_24h_keep_effective", stats)
 
-    next_checkpoint = now + timedelta(hours=float(rules["recommendation_observation_extension_hours"]))
+    extension_count = int(observation["extension_count"] or 0)
+    if extension_count >= max_extensions:
+        return _complete_inconclusive(db, ctx, observation, now, evaluation, quality, stats)
+    extension_number = extension_count + 1
+    target_hour = min(24 * (extension_number + 1), int(max_total_hours))
+    next_checkpoint = started_at + timedelta(hours=target_hour)
+    extension_reason = f"recommendation_observation_extended_to_{target_hour}h"
     extend_recommendation_observation(
         db,
         int(observation["id"]),
         checkpoint_24_at=next_checkpoint,
         latest_stats=evaluation,
         data_quality=quality,
-        reason="recommendation_observation_24h_mixed_extended",
+        reason=extension_reason,
     )
-    return _hold(ctx, "recommendation_observation_24h_mixed_extended", stats)
+    return _hold(ctx, extension_reason, stats)
 
 
 __all__ = [
@@ -485,4 +619,5 @@ __all__ = [
     "observation_baseline",
     "start_observation_after_write",
     "recommendation_observation_plan",
+    "inconclusive_retest_block_reason",
 ]

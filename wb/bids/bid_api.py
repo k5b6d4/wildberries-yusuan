@@ -251,6 +251,52 @@ def collect_keyword_rank_history(
     return result
 
 
+def collect_keyword_daily_metrics(
+    token: str,
+    campaign_id: int,
+    nm_id: int,
+    start: datetime,
+    end: datetime,
+) -> list[dict[str, Any]]:
+    """Return daily keyword counters without requiring `avgPos` to exist."""
+
+    payload = request_json(
+        "POST",
+        f"{ADVERT_API}/adv/v1/normquery/stats",
+        token,
+        {
+            "from": start.strftime("%Y-%m-%d"),
+            "to": end.strftime("%Y-%m-%d"),
+            "items": [{"advertId": campaign_id, "nmId": nm_id}],
+        },
+        read_only=True,
+    )
+    daily_stats = ((payload.get("items") or [{}])[0].get("dailyStats") or []) if isinstance(payload, dict) else []
+    result: list[dict[str, Any]] = []
+    for row in daily_stats:
+        stat = row.get("stat") or {}
+        stat_date = str(row.get("date") or "").strip()
+        keyword = str(stat.get("normQuery") or "").strip()
+        if not stat_date or not keyword:
+            continue
+        try:
+            avg_position = float(stat.get("avgPos"))
+        except (TypeError, ValueError):
+            avg_position = None
+        result.append({
+            "stat_date": stat_date,
+            "norm_query": keyword,
+            "avg_position": avg_position,
+            "views": int(stat.get("views") or 0),
+            "clicks": int(stat.get("clicks") or 0),
+            "atbs": int(stat.get("atbs") or 0),
+            "orders": int(stat.get("orders") or 0),
+            "shks": int(stat.get("shks") or 0),
+            "spend": float(stat.get("spend") or 0),
+        })
+    return result
+
+
 def campaign_stats_summary(token: str, campaign_id: int, start: datetime, end: datetime) -> dict[str, Any]:
     """Compatibility wrapper retaining the one-campaign API contract."""
 
@@ -269,6 +315,7 @@ __all__ = [
     "get_bid_recommendations",
     "collect_keyword_stats",
     "collect_keyword_rank_history",
+    "collect_keyword_daily_metrics",
     "campaign_stats_summaries",
     "campaign_stats_summary",
 ]

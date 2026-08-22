@@ -22,9 +22,13 @@ DEFAULT_RULES = {
     "dayparting_transition_b_max_band": "R61",
     "dayparting_recommendation_low_traffic_no_increase": True,
     "keyword_min_bid": 350,
+    "keyword_non_ab_high_bid_threshold": 1500,
     "keyword_min_views_to_change": 100,
     "keyword_cooldown_seconds": 5400,
     "keyword_daily_change_limit": 6,
+    "keyword_daily_normal_change_limit": 2,
+    "keyword_daily_safety_change_limit": 1,
+    "keyword_daily_hard_write_limit": 3,
     "keyword_early_adjustment_min_delta": 200,
     "keyword_early_adjustment_min_pct": 20,
     "keyword_early_adjustment_initial_min_delta": 500,
@@ -39,7 +43,9 @@ DEFAULT_RULES = {
     "keyword_effect_max_observation_hours": 24,
     "keyword_effect_min_hours": 24,
     "keyword_effect_strong_clicks": 20,
+    "keyword_effect_inconclusive_hours": 48,
     "keyword_effect_lockout_hours": 48,
+    "keyword_legacy_rebaseline_batch_size": 25,
     "keyword_effect_min_clicks": 10,
     "keyword_effect_a_r76_min_clicks": 20,
     "keyword_effect_a_r76_cart_grace_min_atbs": 2,
@@ -74,6 +80,9 @@ DEFAULT_RULES = {
     "recommendation_observation_checkpoint_12_hours": 12,
     "recommendation_observation_checkpoint_24_hours": 24,
     "recommendation_observation_extension_hours": 24,
+    "recommendation_observation_max_total_hours": 72,
+    "recommendation_observation_max_extensions": 2,
+    "recommendation_observation_retest_cooldown_hours": 24,
     "recommendation_observation_min_views_12h": 300,
     "recommendation_observation_min_clicks_12h": 10,
     "recommendation_observation_min_views_24h": 500,
@@ -155,7 +164,15 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
 
 
 def bid_rules(config: dict[str, Any]) -> dict[str, Any]:
-    return deep_merge(DEFAULT_RULES, config.get("bid_automation", {}))
+    overrides = config.get("bid_automation", {})
+    rules = deep_merge(DEFAULT_RULES, overrides)
+    split_keys = {
+        "keyword_daily_normal_change_limit",
+        "keyword_daily_safety_change_limit",
+        "keyword_daily_hard_write_limit",
+    }
+    rules["_keyword_split_limits_configured"] = split_keys.issubset(overrides)
+    return rules
 
 
 def enabled_campaigns(config: dict[str, Any]) -> list[dict[str, Any]]:

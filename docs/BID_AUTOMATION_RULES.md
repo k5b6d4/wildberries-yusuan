@@ -138,6 +138,22 @@ E: score < 30
   - Prefer disabling when the keyword has clear wasted spend or semantic mismatch.
   - If not disabling yet, set no higher than keyword `R50 + buffer` or the API minimum bid.
 
+### Non-A/B Abnormal Recommendation Guard
+
+Keyword recommendations are real-time market observations, not unconditional
+targets. `A` and `B` terms continue to use their grade rules. For `C`, `D`, and
+`E` terms, a target recommendation of `1500 RUB` or more is abnormal:
+
+- Do not raise a C/D/E keyword toward that recommendation.
+- Keep an existing bid below the guard unchanged.
+- Lower an existing C/D/E bid above the guard to `1495 RUB` as an audited
+  safety downshift.
+- A recommendation below `1500 RUB` is handled by the normal grade rule.
+
+The default is `keyword_non_ab_high_bid_threshold=1500`. It is intentionally a
+defaulted optional configuration key, so adding this guard does not require an
+immediate production `config.json` edit.
+
 Automatic disable uses a 30-day zero-order waste rule plus the semantic mismatch rule.
 The 30-day spend thresholds are dynamic: use the campaign's no-order spend
 distribution when available, but never below the configured safety floors.
@@ -210,7 +226,19 @@ Base keyword score and post-change effect score are separate:
 - Base keyword score decides whether the keyword is A/B/C/D/E.
 - Post-change effect score decides whether the current bid band is worth keeping after a real bid write.
 
-Every successful keyword bid write is later evaluated against the keyword metrics captured at the action time. The next checks compute post-action incremental metrics:
+Every successful live keyword bid write creates one persistent `keyword_bid_observations` record after WB verification. Its baseline is the same keyword's current natural-day cumulative snapshot. Post-bid attribution never subtracts two rolling 30-day totals. Raw signed deltas are retained before any score is calculated; cumulative counters are never independently clamped to zero.
+
+Daily observation counters are stored separately from average position. WB can
+return views, clicks, cart adds, orders, and spend before it returns `avgPos`;
+those rows remain usable for a bid baseline. Average position is recorded only
+when available. The in-progress current Moscow day is partial and is not a
+missing completed-day snapshot; completed natural days still require a daily
+row before an effect can be evaluated.
+
+For legacy actions that predate the daily-baseline recorder, a missing baseline
+is recovered only from that exact keyword's latest persisted daily row. This is
+explicitly marked as a new local rebaseline; it does not claim to measure the
+old write's historical effect.
 
 ```text
 post views
@@ -224,14 +252,19 @@ post order conversion rate
 post CPC
 ```
 
+The fixed-day formula is: action-day latest cumulative snapshot minus the verified action-time baseline, plus one latest `keyword_rank_history` snapshot for each later natural day. Same-day reads are replaced, not summed. The rolling long/recent windows remain score inputs only and never enter post-bid increment arithmetic.
+
+Before scoring, the sample is rejected when the action baseline is unavailable, a required daily snapshot is missing, the action-day cumulative counter regresses, spend regresses by more than `0.05 RUB`, or the incremental funnel is contradictory (`clicks > views`, `atbs > clicks`, or `orders > clicks`). Rejected samples keep `decision=hold`, preserve raw metrics/deltas and quality errors in the observation record and `stats_json.bid_effect.data_quality`, and never reach the WB write path.
+
 Post-change evaluation uses a staged observation window instead of a fixed wait:
 
 - `0-6h`: observation lock. Do not follow normal small R-price changes; orders or strong clicks protect the current price rather than triggering another chase.
 - `6-12h`: evaluate early only when there is a strong signal: at least `20` post-action clicks or any order.
 - `12-24h`: evaluate once there are at least `10` post-action clicks.
-- `24h+`: release the observation lock. If post-action clicks are still below `10`, log `low_sample` and do not treat the neutral `50` score as a real effect verdict.
+- `24-48h`: low samples remain locked while the monitor waits for fixed-day snapshots.
+- `48h+`: a valid but insufficient sample becomes `low_sample_hold` and keeps the current bid. `baseline_unavailable`, `missing_daily_snapshot`, counter regression, and funnel inconsistency remain hard holds; do not chase the current recommendation as a low-sample release.
 
-Low-sample rows are logged as observation only.
+One post-change order is not automatically `effective`. If the effect score is below `70`, it is `provisional_positive` until at least 24 hours or 20 clicks; formal effectiveness requires either at least two orders without material CPC/conversion deterioration, or score `>=70` with sufficient sample and no material deterioration.
 
 Effect score starts from 50 and is adjusted by post-action orders, cart adds, wasted clicks, CPC deterioration, and conversion deterioration versus the action-time baseline.
 
@@ -251,7 +284,9 @@ Grade-specific follow-up rules:
 - E:
   - Use the conservative disable rule. Effect score is used only as additional evidence, not as a reason to raise bids.
 
-Effect evaluation is logged into `bid_checks.stats_json.bid_effect` and into the following real action message when it causes a downshift, lockout, observation lock, or low-sample release.
+Effect evaluation is logged into `bid_checks.stats_json.bid_effect`, including raw metrics, signed deltas, source windows, and data-quality errors. `stats_json` remains backward compatible because these are additive fields.
+
+Legacy actions whose old rolling windows are already incomparable are not unlocked in bulk. A bounded local-only `rebaseline` creates one `rebaseline_observing` record at the current bid using a current daily snapshot. It submits no WB write and creates no synthetic `bid_action`. After 24-48 hours of valid fixed-day data it completes as `rebaseline_complete`, allowing normal scoring to resume; missing baseline data remains a hard hold.
 
 ### Search-Level Recommendations
 
@@ -284,9 +319,9 @@ The first version uses local Moscow time and the historical hourly pattern from 
 Search keyword dayparting:
 
 - `01:00-06:00` low traffic:
-  - Do not chase `R76`.
-  - A and B keywords are capped at `R61 + buffer`.
-  - C/D/E keywords keep their normal lower-band logic.
+  - Do not perform any automatic increase, regardless of target band.
+  - Do not rewrite an A/B keyword from R76 to R61 only because of the clock.
+  - Formal safety decreases such as effect downshift, waste rollback, or an explicit no-conversion control may still run.
 - `06:00-09:00` transition:
   - A keywords use the normal rule and can still use `R76 + buffer`.
   - B keywords do not chase `R76`; strong B is capped at `R61 + buffer`.
@@ -296,12 +331,12 @@ Search keyword dayparting:
 - `20:00-23:00` high traffic:
   - A and strictly qualified B keywords may use high-band targets under the normal score gates.
 
-Dayparting never upgrades a keyword. It only caps a selected higher band to a safer lower band. All score, sample, cooldown, daily-limit, disable, and effect-lockout gates still apply.
+The end of the low-traffic period does not generate a price-restoration action. At `06:00` the keyword simply returns to normal scoring and observation rules. A daypart hold does not trigger `early_adjustment` and does not consume a write quota.
 
 ### Cooldowns And Execution Limits
 
 - Monitor recommendations and scores every 30 minutes.
-- Default keyword bid observation protection: up to 24 hours per campaign/nm/keyword after a real write.
+- Default keyword bid observation protection: 24 hours for formal evaluation and up to 48 hours for invalid or insufficient samples.
 - The 90-minute technical cooldown remains as a short safety fallback, but staged post-change observation takes precedence.
 - During observation protection, record recommendation changes but do not follow normal small R-price fluctuations.
 - There is no per-run upward or downward RUB cap. Once a keyword passes the score, sample, cooldown, and daily-limit gates, its target is written directly to the selected real-time keyword recommendation band plus buffer.
@@ -309,7 +344,10 @@ Dayparting never upgrades a keyword. It only caps a selected higher band to a sa
 - From `6h` onward inside the observation lock, early adjustment is allowed only when the new target differs from the current bid by at least `20%` and at least `200 RUB`, and the action direction matches the keyword grade:
   - A/B: early upward adjustment allowed only for strong keywords.
   - D/E: early downward adjustment allowed; do not early chase upward movement.
-- Each campaign/nm/keyword should change at most 6 successful times per day. The 24-hour observation protection normally keeps the real count much lower; this is an anomaly guard.
+- New split-limit mode uses the exact `campaign_id + nm_id + placement + norm_query + action_date` scope: at most 2 normal live attempts, 1 safety live attempt, and 3 total live attempts per day. Both successful and failed `dry_run=false` attempts count; `dry_run=true` and hold decisions do not.
+- Normal actions include R50/R61/R76 tracking, ordinary grade-driven movement, and small recommendation changes. Safety actions include effect downshift, waste rollback, and ordinary effect-based disable. Experiment writes are audited as `action_class=experiment` and remain subject to the hard limit.
+- `semantic_mismatch_force_disable` is audited as `action_class=force_disable`, bypasses normal/safety class limits, remains subject to the hard limit and experiment lock, and does not submit a duplicate minus-keyword write.
+- Existing configs that contain only `keyword_daily_change_limit` keep the legacy single-limit behavior. Split semantics activate only when all three new keys are explicitly configured.
 - There is no per-run keyword count cap. If multiple keywords need changes in one check, process all eligible keyword changes.
 - Live keyword bid writes are submitted one keyword per request with a 5-second delay between keywords.
 - Disable actions should not be auto-reversed within 24 hours; re-enable only after review or a separate recovery rule.
@@ -449,12 +487,15 @@ Hold the bid when:
 - `12h`: run a downside-only checkpoint. Keep observing when results improve, stay mixed, or lack sample. Permit only a rollback to the pre-change bid when deterioration is severe and the normal write guards allow it.
 - `12-24h`: keep the bid locked.
 - `24h`: formally keep, roll back, or extend the observation. An insufficient or low-quality sample extends the same observation by another 24 hours.
+- `24-48h`: first extension, reported as `recommendation_observation_extended_to_48h`.
+- `48-72h`: second and final extension, reported as `recommendation_observation_extended_to_72h`.
+- `72h`: finish as `recommendation_observation_max_duration_inconclusive`, keep the current bid, and stop moving the checkpoint.
 - A successful rollback starts a 24-hour stabilization observation; it cannot immediately reverse back to the failed test price.
 - The 2-hour cooldown remains a secondary write guard. The observation lock takes precedence, so ordinary operation normally produces no more than one recommendation test per 24 hours.
 
 The 12-hour severe-deterioration checks use a minimum of 300 views or 10 clicks and require strong waste, CTR-collapse, or CPC-increase evidence before rollback. The 24-hour sample is sufficient when it has at least 500 views and 20 clicks, at least 2 cart adds, or an order.
 
-Because current campaign statistics are not placement-split, observation quality is at most `medium`. More than three live search-keyword writes during the recommendation observation, or an inactive campaign, marks the window `low`; low-quality windows extend instead of making an effect-based price decision.
+Because current campaign statistics are not placement-split, observation quality is at most `medium`. More than three live search-keyword writes during the recommendation observation, or an inactive campaign, marks the window `low`; low-quality windows extend instead of making an effect-based price decision. After an inconclusive finish, automatic retesting requires quality recovery or the configured retest cooldown; an explicit user-created test may use its separate authorization path.
 
 ### Guardrails
 

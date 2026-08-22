@@ -130,7 +130,7 @@ class KeywordExperimentTests(unittest.TestCase):
                     return_value={"base": {}, "norm_queries": {keyword: {"reachMin": {"bidKopecks": 35000}}}},
                 ),
                 patch("wb.bids.search_keyword_bid_rules.collect_keyword_stats", return_value=stats),
-                patch("wb.bids.search_keyword_bid_rules.collect_keyword_rank_history", return_value=[]),
+                patch("wb.bids.search_keyword_bid_rules.collect_keyword_daily_metrics", return_value=[]),
             ):
                 plans = keyword_plans_for_context(
                     "token",

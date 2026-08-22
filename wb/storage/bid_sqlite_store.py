@@ -204,6 +204,49 @@ def init_bid_db(root: Path) -> sqlite3.Connection:
     )
     db.execute(
         """
+        CREATE TABLE IF NOT EXISTS keyword_daily_metrics (
+            campaign_id INTEGER NOT NULL,
+            nm_id INTEGER NOT NULL,
+            stat_date TEXT NOT NULL,
+            norm_query TEXT NOT NULL,
+            views INTEGER NOT NULL,
+            clicks INTEGER NOT NULL,
+            atbs INTEGER NOT NULL,
+            orders INTEGER NOT NULL,
+            shks INTEGER NOT NULL,
+            spend REAL NOT NULL,
+            source_collected_at TEXT NOT NULL,
+            PRIMARY KEY (campaign_id, nm_id, stat_date, norm_query)
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS keyword_bid_observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            action_id INTEGER UNIQUE,
+            legacy_action_id INTEGER,
+            campaign_id INTEGER NOT NULL,
+            nm_id INTEGER NOT NULL,
+            norm_query TEXT NOT NULL,
+            normalized_keyword TEXT NOT NULL,
+            status TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK (mode IN ('action', 'rebaseline')),
+            started_at TEXT NOT NULL,
+            baseline_date TEXT,
+            baseline_captured_at TEXT,
+            baseline_metrics_json TEXT,
+            latest_metrics_json TEXT,
+            data_quality_json TEXT NOT NULL DEFAULT '{}',
+            last_evaluated_at TEXT,
+            decision TEXT,
+            reason TEXT,
+            completed_at TEXT
+        )
+        """
+    )
+    db.execute(
+        """
         CREATE UNIQUE INDEX IF NOT EXISTS uq_recommendation_bid_observations_active_scope
         ON recommendation_bid_observations(campaign_id, nm_id)
         WHERE status = 'active'
@@ -219,6 +262,25 @@ def init_bid_db(root: Path) -> sqlite3.Connection:
         """
         CREATE INDEX IF NOT EXISTS idx_keyword_rank_history_keyword_date
         ON keyword_rank_history(campaign_id, nm_id, norm_query, stat_date)
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_keyword_daily_metrics_keyword_date
+        ON keyword_daily_metrics(campaign_id, nm_id, norm_query, stat_date)
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_keyword_bid_observations_scope_status
+        ON keyword_bid_observations(campaign_id, nm_id, normalized_keyword, status, started_at)
+        """
+    )
+    db.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_keyword_bid_rebaseline_legacy_action
+        ON keyword_bid_observations(campaign_id, nm_id, normalized_keyword, legacy_action_id)
+        WHERE mode = 'rebaseline' AND legacy_action_id IS NOT NULL
         """
     )
     db.execute(
@@ -350,6 +412,68 @@ def active_recommendation_observation(
         """,
         (int(campaign_id), int(nm_id)),
     ).fetchone()
+
+
+def active_recommendation_observations(db: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Return every active recommendation observation for maintenance sweeps."""
+
+    db.row_factory = sqlite3.Row
+    return db.execute(
+        """
+        SELECT *
+        FROM recommendation_bid_observations
+        WHERE status = 'active'
+        ORDER BY started_at ASC, id ASC
+        """
+    ).fetchall()
+
+
+def latest_recommendation_observation(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+) -> sqlite3.Row | None:
+    db.row_factory = sqlite3.Row
+    return db.execute(
+        """
+        SELECT *
+        FROM recommendation_bid_observations
+        WHERE campaign_id = ? AND nm_id = ?
+        ORDER BY started_at DESC, id DESC
+        LIMIT 1
+        """,
+        (int(campaign_id), int(nm_id)),
+    ).fetchone()
+
+
+def complete_expired_recommendation_observation(
+    db: sqlite3.Connection,
+    observation_id: int,
+    *,
+    completed_at: datetime,
+    decision: str,
+    reason: str,
+) -> bool:
+    """Close one active observation without replacing its historical JSON."""
+
+    with db:
+        cursor = db.execute(
+            """
+            UPDATE recommendation_bid_observations
+            SET status = 'completed',
+                completed_at = ?,
+                decision = ?,
+                reason = ?
+            WHERE id = ? AND status = 'active'
+            """,
+            (
+                completed_at.isoformat(timespec="seconds"),
+                decision,
+                reason,
+                int(observation_id),
+            ),
+        )
+    return cursor.rowcount == 1
 
 
 def start_recommendation_observation(
@@ -585,6 +709,68 @@ def log_keyword_rank_history(
     return len(values)
 
 
+def log_keyword_daily_metrics(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    rows: list[dict[str, Any]],
+    collected_at: datetime,
+) -> int:
+    """Persist daily keyword counters even when WB omits average position."""
+
+    values: list[tuple[Any, ...]] = []
+    collected = collected_at.isoformat(timespec="seconds")
+    for row in rows:
+        stat_date = str(row.get("stat_date") or "").strip()
+        keyword = str(row.get("norm_query") or "").strip()
+        if not stat_date or not keyword:
+            continue
+        values.append((
+            int(campaign_id), int(nm_id), stat_date, keyword,
+            int(row.get("views") or 0), int(row.get("clicks") or 0),
+            int(row.get("atbs") or 0), int(row.get("orders") or 0),
+            int(row.get("shks") or 0), float(row.get("spend") or 0), collected,
+        ))
+    if not values:
+        return 0
+    with db:
+        db.executemany(
+            """
+            INSERT INTO keyword_daily_metrics (
+                campaign_id, nm_id, stat_date, norm_query, views, clicks, atbs, orders, shks, spend, source_collected_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(campaign_id, nm_id, stat_date, norm_query) DO UPDATE SET
+                views = excluded.views, clicks = excluded.clicks, atbs = excluded.atbs,
+                orders = excluded.orders, shks = excluded.shks, spend = excluded.spend,
+                source_collected_at = excluded.source_collected_at
+            """,
+            values,
+        )
+    return len(values)
+
+
+def keyword_daily_metric_rows(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    keyword: str,
+    start_date: str,
+    end_date: str,
+) -> list[dict[str, Any]]:
+    rows = db.execute(
+        """
+        SELECT stat_date, source_collected_at, views, clicks, atbs, orders, shks, spend
+        FROM keyword_daily_metrics
+        WHERE campaign_id = ? AND nm_id = ? AND norm_query = ?
+          AND stat_date >= ? AND stat_date <= ?
+        ORDER BY stat_date
+        """,
+        (int(campaign_id), int(nm_id), keyword, start_date, end_date),
+    ).fetchall()
+    fields = ["stat_date", "source_collected_at", "views", "clicks", "atbs", "orders", "shks", "spend"]
+    return [dict(zip(fields, row, strict=True)) for row in rows]
+
+
 def latest_keyword_rank_history_row(
     db: sqlite3.Connection,
     campaign_id: int,
@@ -605,6 +791,137 @@ def latest_keyword_rank_history_row(
         return None
     fields = ["stat_date", "source_collected_at", "avg_position", "views", "clicks", "atbs", "orders", "spend"]
     return dict(zip(fields, row, strict=True))
+
+
+def keyword_rank_history_for_date(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    keyword: str,
+    stat_date: str,
+) -> dict[str, Any] | None:
+    """Return the one persisted latest daily keyword snapshot for a date."""
+
+    row = db.execute(
+        """
+        SELECT stat_date, collected_at, avg_position, views, clicks, atbs, orders, shks, spend
+        FROM keyword_rank_history
+        WHERE campaign_id = ? AND nm_id = ? AND norm_query = ? AND stat_date = ?
+        """,
+        (int(campaign_id), int(nm_id), keyword, stat_date),
+    ).fetchone()
+    if row is None:
+        return None
+    fields = [
+        "stat_date", "source_collected_at", "avg_position", "views", "clicks",
+        "atbs", "orders", "shks", "spend",
+    ]
+    return dict(zip(fields, row, strict=True))
+
+
+def keyword_rank_history_daily_rows(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    keyword: str,
+    start_date: str,
+    end_date: str,
+) -> list[dict[str, Any]]:
+    """Return one latest snapshot per persisted natural day, never summed."""
+
+    rows = db.execute(
+        """
+        SELECT stat_date, collected_at, avg_position, views, clicks, atbs, orders, shks, spend
+        FROM keyword_rank_history
+        WHERE campaign_id = ? AND nm_id = ? AND norm_query = ?
+          AND stat_date >= ? AND stat_date <= ?
+        ORDER BY stat_date
+        """,
+        (int(campaign_id), int(nm_id), keyword, start_date, end_date),
+    ).fetchall()
+    fields = [
+        "stat_date", "source_collected_at", "avg_position", "views", "clicks",
+        "atbs", "orders", "shks", "spend",
+    ]
+    return [dict(zip(fields, row, strict=True)) for row in rows]
+
+
+def start_keyword_bid_observation(db: sqlite3.Connection, row: dict[str, Any]) -> int | None:
+    """Create one immutable-baseline keyword observation without touching actions."""
+
+    fields = [
+        "action_id", "legacy_action_id", "campaign_id", "nm_id", "norm_query",
+        "normalized_keyword", "status", "mode", "started_at", "baseline_date",
+        "baseline_captured_at", "baseline_metrics_json", "latest_metrics_json",
+        "data_quality_json", "last_evaluated_at", "decision", "reason", "completed_at",
+    ]
+    values = [row.get(field) for field in fields]
+    for index, field in enumerate(fields):
+        if field.endswith("_json") and values[index] is not None and not isinstance(values[index], str):
+            values[index] = json.dumps(values[index], ensure_ascii=False, sort_keys=True)
+    placeholders = ", ".join("?" for _ in fields)
+    with db:
+        cursor = db.execute(
+            f"INSERT OR IGNORE INTO keyword_bid_observations ({', '.join(fields)}) VALUES ({placeholders})",
+            values,
+        )
+    return int(cursor.lastrowid) if cursor.rowcount else None
+
+
+def keyword_bid_observation_for_action(db: sqlite3.Connection, action_id: int) -> sqlite3.Row | None:
+    db.row_factory = sqlite3.Row
+    return db.execute(
+        "SELECT * FROM keyword_bid_observations WHERE action_id = ? LIMIT 1",
+        (int(action_id),),
+    ).fetchone()
+
+
+def latest_keyword_rebaseline_observation(
+    db: sqlite3.Connection,
+    campaign_id: int,
+    nm_id: int,
+    keyword: str,
+    legacy_action_id: int | None,
+) -> sqlite3.Row | None:
+    db.row_factory = sqlite3.Row
+    return db.execute(
+        """
+        SELECT * FROM keyword_bid_observations
+        WHERE campaign_id = ? AND nm_id = ? AND normalized_keyword = ?
+          AND mode = 'rebaseline'
+          AND (? IS NULL OR legacy_action_id = ?)
+        ORDER BY started_at DESC, id DESC
+        LIMIT 1
+        """,
+        (int(campaign_id), int(nm_id), normalize_keyword(keyword), legacy_action_id, legacy_action_id),
+    ).fetchone()
+
+
+def update_keyword_bid_observation(
+    db: sqlite3.Connection,
+    observation_id: int,
+    **values: Any,
+) -> bool:
+    """Persist observation state independently of immutable action audit rows."""
+
+    allowed = {
+        "status", "baseline_date", "baseline_captured_at", "baseline_metrics_json",
+        "latest_metrics_json", "data_quality_json", "last_evaluated_at",
+        "decision", "reason", "completed_at",
+    }
+    updates = {key: value for key, value in values.items() if key in allowed}
+    if not updates:
+        return False
+    for key in ("baseline_metrics_json", "latest_metrics_json", "data_quality_json"):
+        if key in updates and updates[key] is not None and not isinstance(updates[key], str):
+            updates[key] = json.dumps(updates[key], ensure_ascii=False, sort_keys=True)
+    assignments = ", ".join(f"{key} = ?" for key in updates)
+    with db:
+        cursor = db.execute(
+            f"UPDATE keyword_bid_observations SET {assignments} WHERE id = ?",
+            [*updates.values(), int(observation_id)],
+        )
+    return cursor.rowcount == 1
 
 
 def upsert_keyword_experiment_snapshot(db: sqlite3.Connection, row: dict[str, Any]) -> None:
@@ -1149,13 +1466,24 @@ __all__ = [
     "log_bid_check",
     "log_bid_action",
     "active_recommendation_observation",
+    "active_recommendation_observations",
+    "latest_recommendation_observation",
+    "complete_expired_recommendation_observation",
     "start_recommendation_observation",
     "update_recommendation_observation",
     "extend_recommendation_observation",
     "complete_recommendation_observation",
     "search_bid_action_count_since",
     "log_keyword_rank_history",
+    "log_keyword_daily_metrics",
+    "keyword_daily_metric_rows",
     "latest_keyword_rank_history_row",
+    "keyword_rank_history_for_date",
+    "keyword_rank_history_daily_rows",
+    "start_keyword_bid_observation",
+    "keyword_bid_observation_for_action",
+    "latest_keyword_rebaseline_observation",
+    "update_keyword_bid_observation",
     "upsert_keyword_experiment_snapshot",
     "keyword_experiment_snapshots",
     "normalize_keyword",

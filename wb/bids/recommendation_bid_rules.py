@@ -14,6 +14,7 @@ from wb.bids.bid_models import (
     round_to_5,
 )
 from wb.bids.recommendation_observation import (
+    inconclusive_retest_block_reason,
     observation_window_key,
     recommendation_observation_plan,
 )
@@ -135,6 +136,19 @@ def recommendation_plan_for_context(
             now,
             day,
             observation_stats,
+            stats,
+        )
+    retest_block = inconclusive_retest_block_reason(db, ctx, rules, now)
+    if retest_block:
+        return RecommendationPlan(
+            ctx.campaign_id,
+            ctx.api_name or ctx.configured_name,
+            ctx.nm_id,
+            current_bid,
+            None,
+            None,
+            "hold",
+            retest_block,
             stats,
         )
     if daily_bid_action_count(

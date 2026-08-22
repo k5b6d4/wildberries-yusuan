@@ -161,7 +161,8 @@ Current UI notes:
 - Details show only the latest active search keyword state per `campaign_id + nm_id + keyword`; repeated historical check rows must not appear in this table.
 - The keyword detail table shows current bid, keyword grade, current R price band derived from `current_bid` against R50/R61/R76, historical bid, latest submitted bid, `bid_effect.status`, `bid_effect.score`, `bid_effect.reason`, latest check time, latest action time, and monitor-only/apply mode.
 - Historical bid and latest submitted bid should be composed from stored `bid_actions` for the same keyword when available. The web layer may fall back to `stats_json.bid_effect.last_previous_bid`, `last_new_bid`, and `last_action_at`, but must not recalculate bid decisions.
-- Effect statuses such as pending window, low sample, downshift, waste watch, disable watch, effective, neutral, and lockout are display-only signals.
+- Effect statuses such as pending window, provisional positive, invalid sample, window mismatch, counter regression, funnel inconsistency, inconclusive hold, downshift, waste watch, disable watch, effective, neutral, and lockout are display-only signals.
+- Recommendation observation stages must distinguish `locked_until_24h`, `extended_to_48h`, `extended_to_72h`, and `inconclusive_hold`; the UI must not label every post-24-hour window as locked until 24h.
 - Disable candidates are display-only unless a backend action/audit flow explicitly allows execution.
 - Bid action records are displayed below the bid recommendation detail and include action type, old bid, submitted bid, target band, API result summary, verification result, and failure reason.
 
@@ -225,12 +226,12 @@ Suggested fields:
 - budget-zero auto-start allowance;
 - budget dry-run/live state;
 - bid monitor-only/apply state;
-- keyword cooldown and daily change limits;
+- keyword cooldown, legacy daily limit, and normal/safety/hard daily write-attempt limits;
 - keyword write delay;
 - keyword early-adjustment thresholds;
 - keyword effect scoring enablement, observation window, lockout window, and sample thresholds;
 - keyword disable enablement and minimum view/click thresholds;
-- recommendation-placement step and daily limits;
+- recommendation-placement step, daily limit, maximum observation hours, and maximum extensions;
 - token configured/missing status without exposing token values.
 
 Current UI notes:

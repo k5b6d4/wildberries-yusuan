@@ -480,8 +480,11 @@ function currentRBandFor(row) {
 const effectStatusText = value => ({
   disabled:'效果评分关闭', no_action_history:'无历史改价', missing_action_time:'缺少改价时间',
   missing_action_snapshot:'缺少改价时快照', observing:'观察中', pending_window:'观察窗口未到',
-  low_sample:'样本不足', downshift:'建议降档', waste_watch:'消耗观察',
-  disable_watch:'禁用观察', effective:'效果良好', neutral:'效果中性', lockout:'降档锁定中'
+  low_sample:'样本不足', invalid_sample:'无效样本', inconclusive_hold:'无法判断，保持当前价',
+  provisional_positive:'暂时正向，继续观察', window_mismatch:'统计窗口不一致',
+  counter_regression:'累计指标回退', funnel_inconsistent:'漏斗指标矛盾',
+  downshift:'建议降档', waste_watch:'消耗观察', disable_watch:'禁用观察',
+  effective:'效果良好', neutral:'效果中性', lockout:'降档锁定中'
 })[String(value)] || fmt(value);
 const effectStatusClass = status => {
   if (['downshift', 'waste_watch', 'disable_watch', 'lockout'].includes(String(status))) return 'warn';
@@ -527,7 +530,21 @@ const reasonText = value => {
     effect_D_R50_waste_watch:'D 词 R50 消耗观察',
     effect_E_disable_watch:'E 词禁用观察',
     effect_positive:'改价后效果良好',
-    effect_neutral:'改价后效果中性'
+    effect_neutral:'改价后效果中性',
+    effect_one_order_provisional_positive:'已有1单但证据不足，继续观察',
+    effect_low_sample_wait_to_48h:'样本不足，最长观察到48小时',
+    effect_low_sample_48h_inconclusive_hold:'48小时仍样本不足，保持当前价',
+    effect_window_mismatch:'统计窗口不一致，禁止写价',
+    effect_counter_regression:'累计指标回退，禁止写价',
+    effect_funnel_inconsistent:'漏斗指标矛盾，禁止写价',
+    daypart_low_traffic_no_increase:'低流量时段禁止自动加价',
+    keyword_daily_normal_change_limit:'普通写价每日次数已满',
+    keyword_daily_safety_change_limit:'安全动作每日次数已满',
+    keyword_daily_hard_write_limit:'关键词每日写入硬上限已满',
+    recommendation_observation_extended_to_48h:'推荐位观察延长到48小时',
+    recommendation_observation_extended_to_72h:'推荐位观察延长到72小时',
+    recommendation_observation_max_duration_inconclusive:'推荐位72小时仍无法判断，保持当前价',
+    recommendation_observation_inconclusive_retest_cooldown:'推荐位无法判断后的重测冷却中'
   };
   return String(value).split('|').map(part => {
     const [key, rest] = part.split('=', 2);
@@ -1825,6 +1842,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "关键词最低出价": bid_rules.get("keyword_min_bid", "-"),
                 "关键词冷却": f"{bid_rules.get('keyword_cooldown_seconds', '-')}s",
                 "关键词每日次数": bid_rules.get("keyword_daily_change_limit", "-"),
+                "关键词普通/安全/硬上限": (
+                    f"{bid_rules.get('keyword_daily_normal_change_limit', '-')}/"
+                    f"{bid_rules.get('keyword_daily_safety_change_limit', '-')}/"
+                    f"{bid_rules.get('keyword_daily_hard_write_limit', '-')}"
+                ),
                 "关键词写价间隔": f"{bid_rules.get('keyword_write_delay_seconds', '-')}s",
                 "关键词提前调整": f"{bid_rules.get('keyword_early_adjustment_min_delta', '-')}/{bid_rules.get('keyword_early_adjustment_min_pct', '-')}%",
                 "B词R76最低分": bid_rules.get("keyword_b_r76_min_score", "-"),
@@ -1844,6 +1866,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "推荐位步长": bid_rules.get("recommendation_step", "-"),
                 "推荐位最大步长": bid_rules.get("recommendation_max_step", "-"),
                 "推荐位每日次数": bid_rules.get("recommendation_daily_change_limit", "-"),
+                "推荐位观察最大时长": f"{bid_rules.get('recommendation_observation_max_total_hours', '-')}h",
+                "推荐位观察最多延长": bid_rules.get("recommendation_observation_max_extensions", "-"),
             },
             "safety": {
                 "预算 dry_run": str(bool(config.get("dry_run"))),

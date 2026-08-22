@@ -23,6 +23,12 @@ from wb.actions.audit_log import (
 )
 from wb.bids.bid_actions import apply_experiment_keyword_bid, verify_keyword_bids
 from wb.bids.bid_models import KeywordPlan, SEARCH_RULE_NAME
+from wb.bids.keyword_write_limits import (
+    ACTION_CLASS_EXPERIMENT,
+    keyword_limit_audit_fields,
+    keyword_write_limit_state,
+    keyword_write_limits,
+)
 from wb.core.wb_api_client import resolve_write_verification
 from wb.services.keyword_experiment_baseline_service import (
     build_experiment_baseline,
@@ -41,7 +47,17 @@ EXPERIMENT_RULE_NAME = "search_keyword_experiment_lock_1.0"
 EXPERIMENT_BID_ACTION_TYPE = "set_experiment_keyword_bid"
 MAX_EXPERIMENT_HOURS = 48
 MIN_BASELINE_DAYS = 7
-BLOCKED_BID_EFFECT_STATUSES = {"pending_window", "lockout", "low_sample"}
+BLOCKED_BID_EFFECT_STATUSES = {
+    "pending_window",
+    "lockout",
+    "low_sample",
+    "invalid_sample",
+    "inconclusive_hold",
+    "window_mismatch",
+    "counter_regression",
+    "funnel_inconsistent",
+    "provisional_positive",
+}
 
 
 class ExperimentBidPreflightError(ValueError):
@@ -114,25 +130,6 @@ def _last_real_bid_action(db: sqlite3.Connection, experiment: dict[str, Any]) ->
     return _record_from_cursor(cursor, cursor.fetchone())
 
 
-def _daily_change_count(db: sqlite3.Connection, experiment: dict[str, Any], day: str) -> int:
-    row = db.execute(
-        """
-        SELECT COUNT(*)
-        FROM bid_actions
-        WHERE action_date = ?
-          AND campaign_id = ?
-          AND nm_id = ?
-          AND placement = 'search'
-          AND norm_query = ?
-          AND action IN ('set_keyword_bid', 'set_experiment_keyword_bid')
-          AND success = 'true'
-          AND dry_run = 'false'
-        """,
-        (day, int(experiment["campaign_id"]), int(experiment["nm_id"]), str(experiment["norm_query"])),
-    ).fetchone()
-    return int((row or [0])[0] or 0)
-
-
 def _has_prior_test_write(db: sqlite3.Connection, test_id: str) -> bool:
     try:
         row = db.execute(
@@ -195,7 +192,7 @@ def _preflight_scope(experiment: dict[str, Any], now: datetime, rules: dict[str,
         raise ExperimentBidPreflightError("only a draft experiment can be activated and written once")
     if not 1 <= int(rules.get("duration_hours", MAX_EXPERIMENT_HOURS)) <= MAX_EXPERIMENT_HOURS:
         raise ExperimentBidPreflightError("experiment duration must be between 1 and 48 hours")
-    if int(rules.get("keyword_daily_change_limit", 0)) <= 0:
+    if int(keyword_write_limits(rules)["hard"]) <= 0:
         raise ExperimentBidPreflightError("keyword daily change limit prevents an experiment write")
     return {
         "test_id": experiment["test_id"],
@@ -289,9 +286,17 @@ def preflight_experiment_bid(
     cooldown_hours = float(rules.get("keyword_cooldown_seconds", 0)) / 3600
     if hours_since_action <= cooldown_hours:
         raise ExperimentBidPreflightError("keyword cooldown is still active")
-    daily_changes = _daily_change_count(db, experiment, now.date().isoformat())
-    if daily_changes >= int(rules["keyword_daily_change_limit"]):
-        raise ExperimentBidPreflightError("keyword daily change limit is reached")
+    write_limit = keyword_write_limit_state(
+        db,
+        rules,
+        now.date().isoformat(),
+        int(experiment["campaign_id"]),
+        int(experiment["nm_id"]),
+        str(experiment["norm_query"]),
+        ACTION_CLASS_EXPERIMENT,
+    )
+    if not write_limit["allowed"]:
+        raise ExperimentBidPreflightError(str(write_limit["blocked_reason"]))
 
     baseline_band, baseline_buffer = _band_for_bid(baseline_bid, r50, r61, r76)
     test_band, test_buffer = _band_for_bid(float(test_bid), r50, r61, r76)
@@ -302,7 +307,8 @@ def preflight_experiment_bid(
         "latest_check": latest_check,
         "last_real_action": last_action,
         "hours_since_action": round(hours_since_action, 2),
-        "daily_change_count": daily_changes,
+        "daily_change_count": write_limit["total_writes_today"],
+        "write_limit": write_limit,
         "test_bid": test_bid,
         "baseline_bid": baseline_bid,
         "bands": {
@@ -430,6 +436,17 @@ def activate_and_apply_experiment_bid(
     )
 
     plan = _experiment_plan(preflight)
+    write_limit = keyword_write_limit_state(
+        db,
+        rules,
+        now.date().isoformat(),
+        plan.campaign_id,
+        plan.nm_id,
+        plan.keyword,
+        ACTION_CLASS_EXPERIMENT,
+    )
+    if not write_limit["allowed"]:
+        raise ExperimentBidPreflightError(str(write_limit["blocked_reason"]))
     write_error = ""
     try:
         response = apply_experiment_keyword_bid(db, token, test_id, plan, now)
@@ -489,6 +506,7 @@ def activate_and_apply_experiment_bid(
         "r61": plan.r61,
         "r76": plan.r76,
         "avg_position": preflight["baseline"]["windows"]["recent_7d"]["metrics"]["avg_position"],
+        **keyword_limit_audit_fields(write_limit),
     }
     log_bid_action(
         db,

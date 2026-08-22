@@ -1,6 +1,6 @@
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from wb.bids import bid_monitor
 from wb.bids.bid_models import CampaignContext, bid_rules
@@ -48,6 +48,60 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertEqual(set(prefetched[1]), set(prefetched[2]))
         self.assertEqual({row["views"] for row in prefetched[1].values()}, {1})
         self.assertEqual({row["views"] for row in prefetched[2].values()}, {2})
+
+    def test_bid_service_runs_observation_sweep_before_scope_processing(self) -> None:
+        config = {
+            "timezone": "Europe/Moscow",
+            "bid_automation": {},
+            "campaigns": [{"id": 36275031, "enabled": True}],
+        }
+        db = Mock()
+        with (
+            patch("wb.services.bid_service.campaign_contexts", return_value=[]),
+            patch("wb.services.bid_service.sweep_expired_recommendation_observations", return_value=[]) as sweep,
+        ):
+            bid_service.run_bid_check_once(
+                config,
+                "not-a-real-token",
+                ".",
+                db,
+                {36275031},
+                False,
+                False,
+                False,
+            )
+
+        sweep.assert_called_once()
+        self.assertEqual(sweep.call_args.kwargs["valid_scopes"], set())
+        self.assertEqual(sweep.call_args.kwargs["inspected_campaign_ids"], {36275031})
+
+    def test_campaign_recommendation_pause_keeps_search_and_skips_recommendations(self) -> None:
+        context = CampaignContext(
+            campaign_id=37073953,
+            configured_name="search",
+            api_name="search",
+            advert={"settings": {"placements": {"search": True, "recommendations": True}}},
+            nm_id=123,
+            status=9,
+            search_bid=500,
+            recommendation_bid=500,
+        )
+        config = {
+            "timezone": "Europe/Moscow",
+            "bid_automation": {},
+            "campaigns": [{"id": 37073953, "enabled": True, "bid_recommendations_enabled": False}],
+        }
+        with (
+            patch("wb.services.bid_service.campaign_contexts", return_value=[context]),
+            patch("wb.services.bid_service.sweep_expired_recommendation_observations", return_value=[]),
+            patch("wb.services.bid_service.keyword_plans_for_context", return_value=[]) as search,
+            patch("wb.services.bid_service.log_keyword_plans"),
+            patch("wb.services.bid_service.recommendation_plan_for_context") as recommendation,
+        ):
+            bid_service.run_bid_check_once(config, "not-a-real-token", ".", Mock(), {37073953}, False, True, True)
+
+        search.assert_called_once()
+        recommendation.assert_not_called()
 
 
 if __name__ == "__main__":

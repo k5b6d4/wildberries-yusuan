@@ -125,6 +125,10 @@ aggregation.
 - Any effectiveness claim requires an explicit before/after window, a stated
   attribution limitation, and validated compatible statistics. A bid action by
   itself does not prove an effect on spend, orders, or CTR.
+- Search-keyword checks contain cumulative counters for their requested date
+  window. Preserve signed before/after deltas and reject mismatched windows,
+  counter regressions, and impossible incremental funnels before classifying an
+  action as effective, neutral, or harmful; never sum cumulative checks.
 
 ## Data Quality And Safety Checks
 

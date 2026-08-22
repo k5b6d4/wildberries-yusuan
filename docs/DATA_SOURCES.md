@@ -59,6 +59,10 @@ Budget and campaign state can be asynchronous after write operations. Live actio
 
 Campaign statistics can lag or differ from seller UI. Automation should prefer conservative decisions when data is missing or stale.
 
+Keyword statistics in `bid_checks.stats_json.metrics` are cumulative for the requested API date window and must not be summed across checks. They are used for long/recent keyword scoring only. Post-bid attribution uses `keyword_bid_observations`: action-day latest cumulative metrics minus the verified action-time daily baseline, plus one latest daily counter snapshot for every later natural day. `keyword_daily_metrics` stores those daily counters independently from `keyword_rank_history`, because WB may omit `avgPos` while still returning valid funnel metrics. The in-progress current Moscow day is treated as partial rather than a missing completed date. It never subtracts two rolling-window totals. Missing completed-day snapshots, counter regression, and funnel contradictions remain explicit hard holds. The dashboard renders the stored result and must not repair or rescore these samples.
+
+`bid_actions.message` stores additive write-audit fields for keyword actions: `action_class`, same-day normal/safety/total attempt counts before the write, and the applied limit. Failed `dry_run=false` calls are attempts and count toward limits; dry-run records and hold checks do not.
+
 ## Ownership
 
 - `core/wb_api_client.py`: raw API transport and endpoint wrappers.

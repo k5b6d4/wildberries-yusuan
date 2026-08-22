@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any
 
 from wb.bids.bid_api import (
-    collect_keyword_rank_history,
+    collect_keyword_daily_metrics,
     collect_keyword_stats,
     get_bid_recommendations,
     get_keyword_bids,
@@ -26,18 +26,64 @@ from wb.bids.bid_models import (
     percentile,
     rub_from_kopecks,
 )
+from wb.bids.keyword_write_limits import (
+    ACTION_CLASS_FORCE_DISABLE,
+    ACTION_CLASS_SAFETY,
+    keyword_write_limit_state,
+    plan_action_class,
+)
+from wb.bids.keyword_bid_observation import (
+    fixed_daily_sample,
+    observation_for_last_action,
+    hydrate_missing_baseline,
+    persist_observation_evaluation,
+    snapshot_from_rank_row,
+    start_legacy_rebaseline,
+)
 from wb.storage.bid_sqlite_store import (
-    daily_bid_action_count,
     keyword_bid_check_at,
     keyword_experiment_locks,
     last_keyword_bid_action,
     log_bid_check,
     log_keyword_rank_history,
+    log_keyword_daily_metrics,
     normalize_keyword,
     recent_bid_action,
 )
 
 BAND_RANK = {"R50": 1, "R61": 2, "R76": 3}
+EFFECT_HARD_LOCK_STATUSES = frozenset(
+    {
+        "invalid_sample",
+        "inconclusive_hold",
+        "missing_action_snapshot",
+        "window_mismatch",
+        "counter_regression",
+        "funnel_inconsistent",
+        "baseline_unavailable",
+        "missing_daily_snapshot",
+        "rebaseline_required",
+        "low_sample_hold",
+    }
+)
+
+
+def effect_hard_lock_status(bid_effect: dict[str, Any] | None) -> str | None:
+    """Return the invalid-effect status that must never permit a normal write."""
+
+    if not isinstance(bid_effect, dict):
+        return None
+    statuses = [str(bid_effect.get("status") or "")]
+    data_quality = bid_effect.get("data_quality")
+    if isinstance(data_quality, dict):
+        statuses.append(str(data_quality.get("status") or ""))
+    return next((status for status in statuses if status in EFFECT_HARD_LOCK_STATUSES), None)
+
+
+def is_effect_hard_locked(bid_effect: dict[str, Any] | None) -> bool:
+    """Whether invalid or inconclusive attribution must block ordinary writes."""
+
+    return effect_hard_lock_status(bid_effect) is not None
 
 
 def score_keywords(
@@ -189,12 +235,7 @@ def apply_daypart_band_limit(
     if not daypart.get("enabled") or band not in BAND_RANK:
         return band, [], daypart
 
-    if period == "low_traffic":
-        max_band = str(rules["dayparting_low_traffic_search_max_band"])
-        limited = capped_band(band, max_band)
-        if limited != band:
-            return limited, [f"daypart_low_traffic_cap_{band}_to_{limited}"], daypart
-    elif period == "transition" and grade == "B":
+    if period == "transition" and grade == "B":
         max_band = str(rules["dayparting_transition_b_max_band"])
         limited = capped_band(band, max_band)
         if limited != band:
@@ -297,6 +338,15 @@ def grade_target(
     target, target_reason = target_from_recommendation(base_value, rules)
     reason.extend(target_reason)
 
+    abnormal_threshold = _rule_int(rules, "keyword_non_ab_high_bid_threshold", 1500)
+    abnormal_cap = max(int(rules.get("keyword_min_bid", 350)), abnormal_threshold - 5)
+    non_ab_high_bid_cap = grade not in {"A", "B"} and target >= abnormal_threshold
+    if non_ab_high_bid_cap:
+        # C/D/E terms keep their current low bid or take a safety downshift; they
+        # must not buy into an anomalously high keyword recommendation.
+        target = min(int(round(current_bid if current_bid is not None else abnormal_cap)), abnormal_cap)
+        reason.append(f"non_ab_high_bid_cap_{abnormal_cap}")
+
     return int(target), {
         "r50": r50,
         "r61": r61,
@@ -307,6 +357,9 @@ def grade_target(
         "band": band,
         "daypart": daypart,
         "pre_daypart_band": original_band,
+        "non_ab_high_bid_cap": non_ab_high_bid_cap,
+        "non_ab_high_bid_threshold": abnormal_threshold,
+        "non_ab_high_bid_cap_bid": abnormal_cap,
         "reason": "|".join(reason),
     }
 
@@ -637,13 +690,17 @@ def parse_json_object(raw: Any) -> dict[str, Any]:
 
 
 def metrics_from_check(row: Any) -> dict[str, Any]:
-    payload = parse_json_object(row_value(row, "stats_json"))
+    payload = stats_from_check(row)
     metrics = payload.get("metrics") or {}
     return metrics if isinstance(metrics, dict) else {}
 
 
+def stats_from_check(row: Any) -> dict[str, Any]:
+    return parse_json_object(row_value(row, "stats_json"))
+
+
 def target_band_from_check(row: Any) -> str | None:
-    payload = parse_json_object(row_value(row, "stats_json"))
+    payload = stats_from_check(row)
     band = payload.get("target_band")
     return str(band) if band else None
 
@@ -653,13 +710,95 @@ def metric_number(metrics: dict[str, Any], key: str) -> float:
     return float(value) if isinstance(value, (int, float)) else 0.0
 
 
-def metric_delta(current: dict[str, Any], before: dict[str, Any]) -> dict[str, Any]:
-    clicks = max(0.0, metric_number(current, "clicks") - metric_number(before, "clicks"))
-    views = max(0.0, metric_number(current, "views") - metric_number(before, "views"))
-    atbs = max(0.0, metric_number(current, "atbs") - metric_number(before, "atbs"))
-    orders = max(0.0, metric_number(current, "orders") - metric_number(before, "orders"))
-    shks = max(0.0, metric_number(current, "shks") - metric_number(before, "shks"))
-    spend = max(0.0, metric_number(current, "spend") - metric_number(before, "spend"))
+EFFECT_COUNTER_KEYS = ("views", "clicks", "atbs", "orders", "shks")
+EFFECT_METRIC_KEYS = (*EFFECT_COUNTER_KEYS, "spend")
+
+
+def signed_metric_delta(current: dict[str, Any], before: dict[str, Any]) -> dict[str, float]:
+    return {
+        key: round(metric_number(current, key) - metric_number(before, key), 4)
+        for key in EFFECT_METRIC_KEYS
+    }
+
+
+def _effect_window(stats: dict[str, Any] | None) -> dict[str, str]:
+    history = (stats or {}).get("history") or {}
+    if not isinstance(history, dict):
+        return {}
+    return {
+        "from": str(history.get("from") or ""),
+        "to": str(history.get("to") or ""),
+    }
+
+
+def validate_effect_sample(
+    current: dict[str, Any],
+    before: dict[str, Any],
+    action_stats: dict[str, Any] | None = None,
+    current_window: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_delta = signed_metric_delta(current, before)
+    errors: list[dict[str, Any]] = []
+    action_window = _effect_window(action_stats)
+    current_effect_window = _effect_window({"history": current_window or {}})
+    if any(action_window.values()) or any(current_effect_window.values()):
+        if (
+            not action_window.get("from")
+            or not action_window.get("to")
+            or not current_effect_window.get("from")
+            or not current_effect_window.get("to")
+            or action_window["from"] != current_effect_window["from"]
+            or current_effect_window["to"] < action_window["to"]
+        ):
+            errors.append(
+                {
+                    "code": "window_mismatch",
+                    "action_window": action_window,
+                    "current_window": current_effect_window,
+                }
+            )
+
+    regressions = {
+        key: value
+        for key, value in raw_delta.items()
+        if (key in EFFECT_COUNTER_KEYS and value < 0) or (key == "spend" and value < -0.05)
+    }
+    if regressions:
+        errors.append({"code": "counter_regression", "fields": regressions})
+
+    funnel_errors: list[str] = []
+    if raw_delta["clicks"] > raw_delta["views"]:
+        funnel_errors.append("clicks_gt_views")
+    if raw_delta["atbs"] > raw_delta["clicks"]:
+        funnel_errors.append("atbs_gt_clicks")
+    if raw_delta["orders"] > raw_delta["clicks"]:
+        funnel_errors.append("orders_gt_clicks")
+    if funnel_errors:
+        errors.append({"code": "funnel_inconsistent", "fields": funnel_errors})
+
+    primary = str(errors[0]["code"]) if errors else "valid"
+    return {
+        "valid": not errors,
+        "status": primary,
+        "quality": "valid" if not errors else ("low" if primary == "funnel_inconsistent" else "invalid"),
+        "errors": errors,
+        "action_window": action_window,
+        "current_window": current_effect_window,
+        "raw_action_metrics": {key: metric_number(before, key) for key in EFFECT_METRIC_KEYS},
+        "raw_current_metrics": {key: metric_number(current, key) for key in EFFECT_METRIC_KEYS},
+        "raw_delta": raw_delta,
+    }
+
+
+def metric_delta(raw_delta: dict[str, Any]) -> dict[str, Any]:
+    clicks = metric_number(raw_delta, "clicks")
+    views = metric_number(raw_delta, "views")
+    atbs = metric_number(raw_delta, "atbs")
+    orders = metric_number(raw_delta, "orders")
+    shks = metric_number(raw_delta, "shks")
+    spend = metric_number(raw_delta, "spend")
+    if -0.05 <= spend < 0:
+        spend = 0.0
     return {
         "views": int(views),
         "clicks": int(clicks),
@@ -726,6 +865,7 @@ def observation_thresholds(rules: dict[str, Any]) -> dict[str, float | int]:
         "max_hours": max_hours,
         "min_clicks": int(rules["keyword_effect_min_clicks"]),
         "strong_clicks": int(rules.get("keyword_effect_strong_clicks", 20)),
+        "inconclusive_hours": float(rules.get("keyword_effect_inconclusive_hours", 48)),
     }
 
 
@@ -736,7 +876,9 @@ def observation_phase(hours_since: float, thresholds: dict[str, float | int]) ->
         return "6_12h"
     if hours_since < float(thresholds["max_hours"]):
         return "12_24h"
-    return "24h_plus"
+    if hours_since < float(thresholds["inconclusive_hours"]):
+        return "24_48h"
+    return "48h_plus"
 
 
 def early_adjustment_allowed(
@@ -787,6 +929,8 @@ def assess_bid_effect(
     target_bid: int | None,
     rules: dict[str, Any],
     now: datetime,
+    action_stats: dict[str, Any] | None = None,
+    current_window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not bool(rules.get("keyword_effect_enabled", False)):
         return {"status": "disabled"}
@@ -795,12 +939,37 @@ def assess_bid_effect(
 
     action_time = parse_action_time(row_value(last_action, "checked_at"))
     if action_time is None:
-        return {"status": "missing_action_time"}
+        return {
+            "status": "invalid_sample",
+            "lock_active": True,
+            "reason": "effect_missing_action_time",
+            "data_quality": {
+                "valid": False,
+                "status": "missing_action_time",
+                "quality": "invalid",
+                "errors": [{"code": "missing_action_time"}],
+            },
+        }
     if action_time.tzinfo is None and now.tzinfo is not None:
         action_time = action_time.replace(tzinfo=now.tzinfo)
     hours_since = max(0.0, (now - action_time).total_seconds() / 3600)
     action_message = parse_json_object(row_value(last_action, "message"))
     action_reason = str(action_message.get("reason") or "")
+    if (
+        "daypart_low_traffic_cap_" in action_reason
+        and current_bid is not None
+        and target_bid is not None
+        and target_bid > current_bid
+        and hours_since < float(rules.get("keyword_effect_max_observation_hours", 24))
+    ):
+        return {
+            "status": "lockout",
+            "hours_since_action": round(hours_since, 2),
+            "target_band_override": "current",
+            "reason": "daypart_action_observation_lock",
+            "last_action_id": row_value(last_action, "id"),
+            "last_action_reason": action_reason,
+        }
     if (
         "effect_downshift" in action_reason
         and current_bid is not None
@@ -817,32 +986,77 @@ def assess_bid_effect(
             "last_action_reason": action_reason,
         }
 
+    thresholds = observation_thresholds(rules)
     if not action_metrics:
-        return {
+        data_quality = {
+            "valid": False,
             "status": "missing_action_snapshot",
+            "quality": "invalid",
+            "errors": [{"code": "missing_action_snapshot"}],
+            "raw_action_metrics": {},
+            "raw_current_metrics": {
+                key: metric_number(current_metrics, key) for key in EFFECT_METRIC_KEYS
+            },
+            "raw_delta": {},
+        }
+        if hours_since >= float(thresholds["inconclusive_hours"]):
+            return {
+                "status": "inconclusive_hold",
+                "hours_since_action": round(hours_since, 2),
+                "lock_active": True,
+                "reason": "effect_missing_action_snapshot_48h_inconclusive_hold",
+                "last_action_id": row_value(last_action, "id"),
+                "data_quality": data_quality,
+            }
+        return {
+            "status": "invalid_sample",
             "hours_since_action": round(hours_since, 2),
+            "lock_active": True,
+            "reason": "effect_missing_action_snapshot",
             "last_action_id": row_value(last_action, "id"),
+            "data_quality": data_quality,
         }
 
-    action_band = str(action_message.get("target_band") or action_band or current_target_band or "")
-    post_metrics = metric_delta(current_metrics, action_metrics)
-    effect_score = score_bid_effect(post_metrics, action_metrics)
-    thresholds = observation_thresholds(rules)
     phase = observation_phase(hours_since, thresholds)
-    strong_signal = effect_has_strong_signal(post_metrics, thresholds)
-    result: dict[str, Any] = {
-        "status": "observing",
-        "score": effect_score,
+    data_quality = validate_effect_sample(current_metrics, action_metrics, action_stats, current_window)
+    base_result: dict[str, Any] = {
         "hours_since_action": round(hours_since, 2),
         "observation_phase": phase,
         "lock_active": False,
-        "strong_signal": strong_signal,
         "last_action_id": row_value(last_action, "id"),
         "last_action_at": row_value(last_action, "checked_at"),
         "last_previous_bid": row_value(last_action, "previous_bid"),
         "last_new_bid": row_value(last_action, "new_bid"),
-        "last_action_band": action_band or None,
+        "last_action_reason": action_reason,
         "current_target_band": current_target_band,
+        "data_quality": data_quality,
+    }
+    if not data_quality["valid"]:
+        max_invalid_hours = float(thresholds["inconclusive_hours"])
+        if hours_since >= max_invalid_hours:
+            return {
+                **base_result,
+                "status": "inconclusive_hold",
+                "lock_active": True,
+                "reason": "effect_invalid_sample_48h_inconclusive_hold",
+            }
+        return {
+            **base_result,
+            "status": "invalid_sample",
+            "lock_active": True,
+            "reason": f"effect_{data_quality['status']}",
+        }
+
+    action_band = str(action_message.get("target_band") or action_band or current_target_band or "")
+    post_metrics = metric_delta(data_quality["raw_delta"])
+    effect_score = score_bid_effect(post_metrics, action_metrics)
+    strong_signal = effect_has_strong_signal(post_metrics, thresholds)
+    result: dict[str, Any] = {
+        **base_result,
+        "status": "observing",
+        "score": effect_score,
+        "strong_signal": strong_signal,
+        "last_action_band": action_band or None,
         "post_metrics": post_metrics,
     }
     if hours_since < float(thresholds["min_hours"]):
@@ -875,10 +1089,27 @@ def assess_bid_effect(
         result["lock_active"] = True
         result["reason"] = "effect_observation_12_24h"
         return result
-    if post_metrics["clicks"] < int(thresholds["min_clicks"]) and not strong_signal:
-        result["status"] = "low_sample"
-        result["reason"] = "effect_low_sample_release"
+    if (
+        post_metrics["clicks"] < int(thresholds["min_clicks"])
+        and not strong_signal
+        and hours_since < float(thresholds["inconclusive_hours"])
+    ):
+        result["status"] = "pending_window"
+        result["lock_active"] = True
+        result["reason"] = "effect_low_sample_wait_to_48h"
         return result
+    if post_metrics["clicks"] < int(thresholds["min_clicks"]) and not strong_signal:
+        result["status"] = "inconclusive_hold"
+        result["lock_active"] = True
+        result["reason"] = "effect_low_sample_48h_inconclusive_hold"
+        return result
+
+    if post_metrics["orders"] == 1 and effect_score < 70:
+        if hours_since < float(thresholds["max_hours"]) and post_metrics["clicks"] < int(thresholds["strong_clicks"]):
+            result["status"] = "provisional_positive"
+            result["lock_active"] = True
+            result["reason"] = "effect_one_order_provisional_positive"
+            return result
 
     grade = grade or ""
     poor_r76 = effect_score < 40 or (post_metrics["orders"] == 0 and post_metrics["atbs"] <= 1)
@@ -894,11 +1125,134 @@ def assess_bid_effect(
         result.update({"status": "waste_watch", "reason": "effect_D_R50_waste_watch"})
     elif grade == "E" and poor_no_cart:
         result.update({"status": "disable_watch", "reason": "effect_E_disable_watch"})
-    elif effect_score >= 70 or post_metrics["orders"] > 0:
-        result.update({"status": "effective", "reason": "effect_positive"})
     else:
-        result.update({"status": "neutral", "reason": "effect_neutral"})
+        post_cpc = post_metrics.get("cpc")
+        base_cpc = action_metrics.get("cpc")
+        cpc_ok = not (
+            isinstance(post_cpc, (int, float))
+            and isinstance(base_cpc, (int, float))
+            and base_cpc > 0
+            and post_cpc > base_cpc * 1.3
+        )
+        base_order_cr = metric_number(action_metrics, "order_cr")
+        post_order_cr = metric_number(post_metrics, "order_cr")
+        conversion_ok = base_order_cr <= 0 or post_order_cr >= base_order_cr * 0.7
+        sample_sufficient = post_metrics["clicks"] >= int(thresholds["min_clicks"])
+        formally_effective = (
+            (post_metrics["orders"] >= 2 and cpc_ok and conversion_ok)
+            or (effect_score >= 70 and sample_sufficient and cpc_ok and conversion_ok)
+        )
+        if formally_effective:
+            result.update({"status": "effective", "reason": "effect_positive"})
+        elif post_metrics["orders"] == 1:
+            result.update({"status": "provisional_positive", "reason": "effect_one_order_provisional_positive"})
+        else:
+            result.update({"status": "neutral", "reason": "effect_neutral"})
     return result
+
+
+def _metrics_with_rates(metrics: dict[str, Any]) -> dict[str, Any]:
+    result = {key: metric_number(metrics, key) for key in EFFECT_METRIC_KEYS}
+    result.update(metric_delta(result))
+    return result
+
+
+def assess_fixed_daily_bid_observation(
+    db: sqlite3.Connection,
+    observation: Any,
+    last_action: Any,
+    action_band: str | None,
+    grade: str,
+    current_target_band: str | None,
+    current_bid: float | None,
+    target_bid: int | None,
+    rules: dict[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    """Evaluate a persistent keyword observation using natural-day snapshots only."""
+
+    row = dict(observation)
+    existing_status = str(row.get("status") or "")
+    existing_decision = str(row.get("decision") or "")
+    if existing_status == "completed":
+        if str(row.get("mode")) == "rebaseline":
+            return {"status": "rebaseline_complete", "lock_active": False, "reason": row.get("reason")}
+        latest = parse_json_object(row.get("latest_metrics_json"))
+        effect = latest.get("effect") if isinstance(latest.get("effect"), dict) else {}
+        if effect:
+            return effect
+        return {
+            "status": existing_decision or "neutral",
+            "lock_active": existing_decision in {"low_sample_hold", "inconclusive_hold"},
+            "reason": row.get("reason"),
+        }
+
+    if existing_status == "baseline_unavailable":
+        effect = {
+            "status": "baseline_unavailable",
+            "lock_active": True,
+            "reason": "effect_baseline_unavailable",
+            "data_quality": parse_json_object(row.get("data_quality_json")),
+        }
+        persist_observation_evaluation(db, observation, effect, effect["data_quality"], now)
+        return effect
+
+    sample = fixed_daily_sample(db, observation, now)
+    if not sample["valid"]:
+        effect = {
+            "status": str(sample["status"]),
+            "lock_active": True,
+            "reason": f"effect_{sample['status']}",
+            "data_quality": sample,
+        }
+        persist_observation_evaluation(db, observation, effect, sample, now)
+        return effect
+
+    baseline = parse_json_object(row.get("baseline_metrics_json"))
+    post_metrics = sample["post_metrics"]
+    current_metrics = {
+        key: metric_number(baseline, key) + metric_number(post_metrics, key)
+        for key in EFFECT_METRIC_KEYS
+    }
+    mode = str(row.get("mode") or "action")
+    evaluation_action = last_action
+    if mode == "rebaseline":
+        evaluation_action = {
+            "id": row.get("legacy_action_id"),
+            "checked_at": row.get("started_at"),
+            "previous_bid": current_bid,
+            "new_bid": current_bid,
+            "message": '{"reason":"legacy_rolling_window_mismatch_rebaseline"}',
+        }
+        action_band = None
+    effect = assess_bid_effect(
+        evaluation_action,
+        _metrics_with_rates(baseline),
+        action_band,
+        _metrics_with_rates(current_metrics),
+        grade,
+        current_target_band,
+        current_bid,
+        target_bid,
+        rules,
+        now,
+    )
+    effect["data_quality"] = sample
+    effect["post_metrics"] = metric_delta(post_metrics)
+    if effect.get("status") == "inconclusive_hold" and effect.get("reason") == "effect_low_sample_48h_inconclusive_hold":
+        effect["status"] = "low_sample_hold"
+        effect["reason"] = "effect_low_sample_48h_hold_current_bid"
+        effect["lock_active"] = True
+    if (
+        mode == "rebaseline"
+        and effect.get("observation_phase") in {"24_48h", "48h_plus"}
+        and effect.get("status") not in {"pending_window", "provisional_positive", "low_sample_hold"}
+    ):
+        effect["status"] = "rebaseline_complete"
+        effect["lock_active"] = False
+        effect["reason"] = "legacy_rolling_window_mismatch_rebaseline_complete"
+    persist_observation_evaluation(db, observation, effect, sample, now)
+    return effect
 
 
 def target_for_band(band: str, meta: dict[str, Any], rules: dict[str, Any]) -> int | None:
@@ -936,19 +1290,57 @@ def keyword_plans_for_context(
     recent_start = now - timedelta(days=int(rules["recent_days"]) - 1)
     full_stats = collect_keyword_stats(token, ctx.campaign_id, ctx.nm_id, active, start, end)
     recent_stats = collect_keyword_stats(token, ctx.campaign_id, ctx.nm_id, active, recent_start, end)
-    try:
-        rank_history = collect_keyword_rank_history(token, ctx.campaign_id, ctx.nm_id, recent_start, end)
-        log_keyword_rank_history(db, ctx.campaign_id, ctx.nm_id, rank_history, now)
-    except Exception as exc:
-        print(f"{ctx.campaign_id}/{ctx.nm_id}: keyword rank history read failed: {exc}")
+    daily_metrics = collect_keyword_daily_metrics(token, ctx.campaign_id, ctx.nm_id, recent_start, end)
+    log_keyword_daily_metrics(db, ctx.campaign_id, ctx.nm_id, daily_metrics, now)
+    rank_history = [item for item in daily_metrics if item.get("avg_position") is not None]
+    if rank_history:
+        try:
+            # The same read also supplies the optional rank history; missing avgPos must
+            # never discard the daily counters used for observation baselines.
+            log_keyword_rank_history(db, ctx.campaign_id, ctx.nm_id, rank_history, now)
+        except Exception as exc:
+            print(f"{ctx.campaign_id}/{ctx.nm_id}: keyword rank history write failed: {exc}")
     scored, baselines = score_keywords(active, full_stats, recent_stats)
     atb_median = baselines.get("atb_rate", {}).get("p50")
     for row in scored.values():
         row["campaign_atb_median"] = atb_median
         row["baselines"] = baselines
+    daily_snapshots = {
+        str(item.get("norm_query")): snapshot
+        for item in daily_metrics
+        if str(item.get("stat_date") or "") == day
+        if (snapshot := snapshot_from_rank_row({**item, "source_collected_at": now.isoformat(timespec="seconds")})) is not None
+    }
+    latest_daily_snapshots: dict[str, dict[str, Any]] = {}
+    for item in daily_metrics:
+        snapshot = snapshot_from_rank_row({**item, "source_collected_at": now.isoformat(timespec="seconds")})
+        if snapshot is None:
+            continue
+        keyword = str(item.get("norm_query") or "")
+        previous = latest_daily_snapshots.get(keyword)
+        if previous is None or str(snapshot["stat_date"]) > str(previous["stat_date"]):
+            latest_daily_snapshots[keyword] = snapshot
+
+    action_contexts: dict[str, tuple[Any, Any, dict[str, Any]]] = {}
+    for keyword in active:
+        last_action = last_keyword_bid_action(db, ctx.campaign_id, ctx.nm_id, keyword)
+        action_check = None
+        action_stats: dict[str, Any] = {}
+        if last_action is not None:
+            action_check = keyword_bid_check_at(
+                db,
+                ctx.campaign_id,
+                ctx.nm_id,
+                keyword,
+                str(row_value(last_action, "checked_at")),
+            )
+            action_stats = stats_from_check(action_check)
+        action_contexts[keyword] = (last_action, action_check, action_stats)
 
     experiment_locks = keyword_experiment_locks(db, ctx.campaign_id, ctx.nm_id, now)
     plans: list[KeywordPlan] = []
+    legacy_rebaselines_created = 0
+    legacy_rebaseline_batch_size = int(rules.get("keyword_legacy_rebaseline_batch_size", 25))
     for keyword in sorted(active):
         score_row = scored[keyword]
         bid_row = keyword_bids.get(keyword)
@@ -974,28 +1366,78 @@ def keyword_plans_for_context(
             "recent_orders",
             "recent_spend",
         ]}
-        last_action = last_keyword_bid_action(db, ctx.campaign_id, ctx.nm_id, keyword)
-        action_check = None
-        if last_action is not None:
-            action_check = keyword_bid_check_at(
+        last_action, action_check, action_stats = action_contexts[keyword]
+        observation = observation_for_last_action(
+            db,
+            ctx.campaign_id,
+            ctx.nm_id,
+            keyword,
+            int(row_value(last_action, "id")) if last_action is not None else None,
+        )
+        if observation is not None and hydrate_missing_baseline(
+            db,
+            observation,
+            daily_snapshots.get(keyword) or latest_daily_snapshots.get(keyword),
+            now,
+        ):
+            observation = observation_for_last_action(
                 db,
                 ctx.campaign_id,
                 ctx.nm_id,
                 keyword,
-                str(row_value(last_action, "checked_at")),
+                int(row_value(last_action, "id")) if last_action is not None else None,
             )
-        bid_effect = assess_bid_effect(
-            last_action,
-            metrics_from_check(action_check),
-            target_band_from_check(action_check),
-            current_metrics,
-            score_row["grade"],
-            meta.get("band"),
-            current_bid,
-            target_bid,
-            rules,
-            now,
-        )
+        if observation is not None:
+            bid_effect = assess_fixed_daily_bid_observation(
+                db,
+                observation,
+                last_action,
+                target_band_from_check(action_check),
+                score_row["grade"],
+                meta.get("band"),
+                current_bid,
+                target_bid,
+                rules,
+                now,
+            )
+        else:
+            bid_effect = assess_bid_effect(
+                last_action,
+                metrics_from_check(action_check),
+                target_band_from_check(action_check),
+                current_metrics,
+                score_row["grade"],
+                meta.get("band"),
+                current_bid,
+                target_bid,
+                rules,
+                now,
+                action_stats=action_stats,
+                current_window={"from": start.strftime("%Y-%m-%d"), "to": end.strftime("%Y-%m-%d")},
+            )
+            legacy_quality = bid_effect.get("data_quality") or {}
+            if (
+                last_action is not None
+                and bid_effect.get("status") == "inconclusive_hold"
+                and legacy_quality.get("status") == "window_mismatch"
+            ):
+                if legacy_rebaselines_created < legacy_rebaseline_batch_size:
+                    created = start_legacy_rebaseline(
+                        db,
+                        legacy_action_id=int(row_value(last_action, "id")),
+                        campaign_id=ctx.campaign_id,
+                        nm_id=ctx.nm_id,
+                        keyword=keyword,
+                        captured_at=now,
+                        daily_snapshot=daily_snapshots.get(keyword),
+                    )
+                    legacy_rebaselines_created += int(created is not None)
+                bid_effect = {
+                    "status": "rebaseline_required",
+                    "lock_active": True,
+                    "reason": "legacy_rolling_window_mismatch_rebaseline_required",
+                    "data_quality": legacy_quality,
+                }
         override_band = bid_effect.get("target_band_override")
         if override_band == "current" and current_bid is not None:
             target_bid = int(round(current_bid))
@@ -1023,42 +1465,93 @@ def keyword_plans_for_context(
                 target_bid = capped_target
                 meta["band"] = "R50"
                 reason += f"|{zero_order_cap['reason']}"
+        non_ab_high_bid_cap = bool(meta.get("non_ab_high_bid_cap"))
+        non_ab_high_bid_limit = int(meta.get("non_ab_high_bid_cap_bid") or 1495)
         delta = None if target_bid is None or current_bid is None else target_bid - current_bid
         effect_lock_active = bool(bid_effect.get("lock_active"))
         effect_lock_reason = str(bid_effect.get("reason") or "effect_observation_lock")
         effect_observation_phase = str(bid_effect.get("observation_phase") or "")
-        effect_early_allowed = effect_lock_active and early_adjustment_allowed(
-            current_bid,
-            delta,
-            score_row["grade"],
-            rules,
-            effect_observation_phase,
+        effect_hard_status = effect_hard_lock_status(bid_effect)
+        daypart_driven_target = (
+            "daypart_" in str(meta.get("reason") or "")
+            or "daypart_" in str(bid_effect.get("last_action_reason") or "")
+        )
+        effect_early_allowed = (
+            effect_lock_active
+            and effect_hard_status is None
+            and not daypart_driven_target
+            and early_adjustment_allowed(
+                current_bid,
+                delta,
+                score_row["grade"],
+                rules,
+                effect_observation_phase,
+            )
         )
         mismatch_phrase = semantic_mismatch_phrase(keyword, rules)
         disable_signal = keyword_disable_signal(score_row, rules, meta, bid_effect, bid_history)
         experiment_lock = experiment_locks.get(normalize_keyword(keyword))
+        change_action_class = plan_action_class("change", reason)
+        write_limit_state = keyword_write_limit_state(
+            db,
+            rules,
+            day,
+            ctx.campaign_id,
+            ctx.nm_id,
+            keyword,
+            change_action_class,
+        )
         if experiment_lock:
             reason += f"|keyword_experiment_lock:{experiment_lock['test_id']}:{experiment_lock['status']}"
             decision = "hold"
         elif mismatch_phrase:
-            decision = "disable"
-            target_bid = None
-            delta = None
             reason += f"|semantic_mismatch_force_disable:{mismatch_phrase}"
-        elif disable_signal:
-            reason += f"|{disable_signal['reason']}"
-            if effect_lock_active and not bool(disable_signal.get("bypass_effect_lock", False)):
-                reason += f"|{effect_lock_reason}"
-            elif daily_bid_action_count(
+            write_limit_state = keyword_write_limit_state(
                 db,
-                SEARCH_RULE_NAME,
+                rules,
                 day,
                 ctx.campaign_id,
                 ctx.nm_id,
-                "search",
                 keyword,
-            ) >= int(rules["keyword_daily_change_limit"]):
-                reason += "|daily_change_limit"
+                ACTION_CLASS_FORCE_DISABLE,
+            )
+            if not write_limit_state["allowed"]:
+                reason += f"|{write_limit_state['blocked_reason']}"
+            else:
+                decision = "disable"
+                target_bid = None
+                delta = None
+        elif non_ab_high_bid_cap and current_bid is not None and current_bid > non_ab_high_bid_limit:
+            write_limit_state = keyword_write_limit_state(
+                db,
+                rules,
+                day,
+                ctx.campaign_id,
+                ctx.nm_id,
+                keyword,
+                ACTION_CLASS_SAFETY,
+            )
+            if not write_limit_state["allowed"]:
+                reason += f"|{write_limit_state['blocked_reason']}"
+            else:
+                decision = "change"
+        elif effect_hard_status is not None:
+            reason += f"|{effect_lock_reason}|effect_hard_lock:{effect_hard_status}"
+        elif disable_signal:
+            reason += f"|{disable_signal['reason']}"
+            write_limit_state = keyword_write_limit_state(
+                db,
+                rules,
+                day,
+                ctx.campaign_id,
+                ctx.nm_id,
+                keyword,
+                ACTION_CLASS_SAFETY,
+            )
+            if effect_lock_active and not bool(disable_signal.get("bypass_effect_lock", False)):
+                reason += f"|{effect_lock_reason}"
+            elif not write_limit_state["allowed"]:
+                reason += f"|{write_limit_state['blocked_reason']}"
             else:
                 recent = recent_bid_action(
                     db,
@@ -1076,6 +1569,12 @@ def keyword_plans_for_context(
                     decision = "disable"
                     target_bid = None
                     delta = None
+        elif (
+            (meta.get("daypart") or {}).get("period") == "low_traffic"
+            and delta is not None
+            and delta > 0
+        ):
+            reason += "|daypart_low_traffic_no_increase"
         elif target_bid is None:
             reason += "|missing_target"
         elif score_row["views"] < int(rules["keyword_min_views_to_change"]):
@@ -1084,20 +1583,15 @@ def keyword_plans_for_context(
             reason += "|already_near_target"
         elif effect_lock_active:
             if effect_early_allowed:
-                decision = "change"
-                reason += f"|{effect_lock_reason}|early_adjustment"
+                if write_limit_state["allowed"]:
+                    decision = "change"
+                    reason += f"|{effect_lock_reason}|early_adjustment"
+                else:
+                    reason += f"|{write_limit_state['blocked_reason']}"
             else:
                 reason += f"|{effect_lock_reason}"
-        elif daily_bid_action_count(
-            db,
-            SEARCH_RULE_NAME,
-            day,
-            ctx.campaign_id,
-            ctx.nm_id,
-            "search",
-            keyword,
-        ) >= int(rules["keyword_daily_change_limit"]):
-            reason += "|daily_change_limit"
+        elif not write_limit_state["allowed"]:
+            reason += f"|{write_limit_state['blocked_reason']}"
         else:
             recent = recent_bid_action(
                 db,
@@ -1110,7 +1604,10 @@ def keyword_plans_for_context(
                 int(rules["keyword_cooldown_seconds"]),
             )
             if recent:
-                if early_adjustment_allowed(current_bid, delta, score_row["grade"], rules):
+                if (
+                    not daypart_driven_target
+                    and early_adjustment_allowed(current_bid, delta, score_row["grade"], rules)
+                ):
                     decision = "change"
                     reason += "|early_adjustment"
                 else:
@@ -1128,15 +1625,22 @@ def keyword_plans_for_context(
                 "to": end.strftime("%Y-%m-%d"),
             },
             "metrics": current_metrics,
+            "daily_snapshot": daily_snapshots.get(keyword),
             "baselines": baselines,
             "target_band": meta.get("band"),
             "pre_daypart_band": meta.get("pre_daypart_band"),
             "daypart": meta.get("daypart"),
             "bid_source": bid_source,
             "bid_effect": bid_effect,
+            "data_quality": bid_effect.get("data_quality"),
             "bid_history": bid_history,
             "disable_signal": disable_signal,
             "zero_order_bid_cap": zero_order_cap,
+            "non_ab_high_bid_cap": {
+                "active": non_ab_high_bid_cap,
+                "threshold": non_ab_high_bid_limit + 5,
+                "cap_bid": non_ab_high_bid_limit,
+            },
             "semantic_mismatch_phrase": mismatch_phrase,
             "experiment_lock": (
                 {
@@ -1148,6 +1652,7 @@ def keyword_plans_for_context(
                 if experiment_lock
                 else None
             ),
+            "write_limit": write_limit_state,
         }
         plans.append(
             KeywordPlan(
@@ -1224,6 +1729,8 @@ __all__ = [
     "grade_target",
     "should_disable_keyword",
     "keyword_disable_signal",
+    "effect_hard_lock_status",
+    "is_effect_hard_locked",
     "keyword_bid_history_profile",
     "zero_order_bid_cap_signal",
     "semantic_mismatch_phrase",

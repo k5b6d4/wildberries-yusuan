@@ -21,6 +21,16 @@ from wb.bids.bid_models import (
     rub_from_kopecks,
 )
 from wb.bids.recommendation_observation import start_observation_after_write
+from wb.bids.keyword_bid_observation import start_observation_after_keyword_write
+from wb.bids.search_keyword_bid_rules import effect_hard_lock_status
+from wb.bids.keyword_write_limits import (
+    ACTION_CLASS_FORCE_DISABLE,
+    ACTION_CLASS_NORMAL,
+    ACTION_CLASS_SAFETY,
+    keyword_limit_audit_fields,
+    keyword_write_limit_state,
+    plan_action_class,
+)
 from wb.core.wb_api_client import ADVERT_API, request_json, resolve_write_verification
 from wb.storage.bid_sqlite_store import (
     get_keyword_experiment,
@@ -204,6 +214,14 @@ def set_keyword_minus(token: str, campaign_id: int, nm_id: int, keywords: list[s
     current_minus = get_keyword_minus(token, campaign_id, nm_id)
     requested = {keyword for keyword in keywords if keyword}
     merged = sorted(current_minus | requested)
+    added = sorted(requested - current_minus)
+    if not added:
+        return {
+            "api_response": {"status": "already_disabled"},
+            "previous_minus_count": len(current_minus),
+            "submitted_minus_count": len(current_minus),
+            "added": [],
+        }
     body = {
         "advert_id": campaign_id,
         "nm_id": nm_id,
@@ -225,8 +243,85 @@ def set_keyword_minus(token: str, campaign_id: int, nm_id: int, keywords: list[s
         "api_response": response,
         "previous_minus_count": len(current_minus),
         "submitted_minus_count": len(merged),
-        "added": sorted(requested - current_minus),
+        "added": added,
     }
+
+
+def _log_held_keyword_write(
+    db: sqlite3.Connection,
+    plan: KeywordPlan,
+    now: datetime,
+    day: str,
+) -> None:
+    log_bid_check(
+        db,
+        {
+            "checked_at": now.isoformat(timespec="seconds"),
+            "date": day,
+            "rule_name": SEARCH_RULE_NAME,
+            "campaign_id": plan.campaign_id,
+            "campaign_name": plan.campaign_name,
+            "nm_id": plan.nm_id,
+            "placement": "search",
+            "norm_query": plan.keyword,
+            "state": plan.state,
+            "current_bid": plan.current_bid,
+            "target_bid": plan.target_bid,
+            "delta": plan.delta,
+            "score": plan.score,
+            "grade": plan.grade,
+            "decision": "hold",
+            "reason": plan.reason,
+            "r50": plan.r50,
+            "r61": plan.r61,
+            "r76": plan.r76,
+            "search_competitive": plan.search_competitive,
+            "search_leader": plan.search_leader,
+            "search_top2": plan.search_top2,
+            "stats_json": json.dumps(plan.stats, ensure_ascii=False),
+            "dry_run": "false",
+        },
+    )
+
+
+def _reserve_keyword_write_plans(
+    db: sqlite3.Connection,
+    plans: list[KeywordPlan],
+    rules: dict[str, Any],
+    now: datetime,
+    day: str,
+) -> list[KeywordPlan]:
+    reservations: dict[tuple[int, int, str], dict[str, int]] = {}
+    allowed: list[KeywordPlan] = []
+    for plan in plans:
+        action_class = plan_action_class(plan.decision, plan.reason)
+        scope = (plan.campaign_id, plan.nm_id, normalize_keyword(plan.keyword))
+        pending = reservations.setdefault(scope, {})
+        state = keyword_write_limit_state(
+            db,
+            rules,
+            day,
+            plan.campaign_id,
+            plan.nm_id,
+            plan.keyword,
+            action_class,
+            pending_counts=pending,
+        )
+        plan.stats["write_limit"] = state
+        if not state["allowed"]:
+            plan.decision = "hold"
+            plan.reason += f"|{state['blocked_reason']}"
+            _log_held_keyword_write(db, plan, now, day)
+            continue
+        pending["total_writes_today"] = int(pending.get("total_writes_today", 0)) + 1
+        if action_class == ACTION_CLASS_NORMAL:
+            pending["normal_changes_today"] = int(pending.get("normal_changes_today", 0)) + 1
+        elif action_class == ACTION_CLASS_SAFETY:
+            pending["safety_changes_today"] = int(pending.get("safety_changes_today", 0)) + 1
+        elif action_class == ACTION_CLASS_FORCE_DISABLE:
+            pending["force_disables_today"] = int(pending.get("force_disables_today", 0)) + 1
+        allowed.append(plan)
+    return allowed
 
 
 def set_recommendation_bid(token: str, plan: RecommendationPlan) -> dict[str, Any]:
@@ -351,39 +446,34 @@ def apply_keyword_plans(
             "started_at": experiment["started_at"],
             "expires_at": experiment["expires_at"],
         }
-        log_bid_check(
-            db,
-            {
-                "checked_at": now.isoformat(timespec="seconds"),
-                "date": day,
-                "rule_name": SEARCH_RULE_NAME,
-                "campaign_id": plan.campaign_id,
-                "campaign_name": plan.campaign_name,
-                "nm_id": plan.nm_id,
-                "placement": "search",
-                "norm_query": plan.keyword,
-                "state": plan.state,
-                "current_bid": plan.current_bid,
-                "target_bid": plan.target_bid,
-                "delta": plan.delta,
-                "score": plan.score,
-                "grade": plan.grade,
-                "decision": "hold",
-                "reason": plan.reason,
-                "r50": plan.r50,
-                "r61": plan.r61,
-                "r76": plan.r76,
-                "search_competitive": plan.search_competitive,
-                "search_leader": plan.search_leader,
-                "search_top2": plan.search_top2,
-                "stats_json": json.dumps(plan.stats, ensure_ascii=False),
-                "dry_run": "false",
-            },
-        )
+        _log_held_keyword_write(db, plan, now, day)
     if blocked:
         print(f"{ctx.campaign_id}/{ctx.nm_id}: held {len(blocked)} keyword writes due to experiment locks")
-    changes = [plan for plan in plans if plan.decision == "change" and plan.target_bid is not None]
-    disables = [plan for plan in plans if plan.decision == "disable"]
+    hard_blocked = [
+        plan
+        for plan in plans
+        if plan.decision in {"change", "disable"}
+        and effect_hard_lock_status(plan.stats.get("bid_effect")) is not None
+        and not (
+            plan.decision == "disable"
+            and "semantic_mismatch_force_disable" in plan.reason
+        )
+    ]
+    for plan in hard_blocked:
+        hard_status = effect_hard_lock_status(plan.stats.get("bid_effect"))
+        plan.decision = "hold"
+        plan.reason += f"|effect_hard_lock:{hard_status}"
+        _log_held_keyword_write(db, plan, now, day)
+    if hard_blocked:
+        print(f"{ctx.campaign_id}/{ctx.nm_id}: held {len(hard_blocked)} keyword writes due to invalid effect data")
+    write_candidates = [
+        plan
+        for plan in plans
+        if (plan.decision == "change" and plan.target_bid is not None) or plan.decision == "disable"
+    ]
+    allowed_writes = _reserve_keyword_write_plans(db, write_candidates, rules, now, day)
+    changes = [plan for plan in allowed_writes if plan.decision == "change" and plan.target_bid is not None]
+    disables = [plan for plan in allowed_writes if plan.decision == "disable"]
     if changes:
         response = set_keyword_bids(
             token,
@@ -423,8 +513,9 @@ def apply_keyword_plans(
                 "r50": plan.r50,
                 "r61": plan.r61,
                 "r76": plan.r76,
+                **keyword_limit_audit_fields(plan.stats.get("write_limit") or {}),
             }
-            log_bid_action(
+            action_id = log_bid_action(
                 db,
                 {
                     "action_date": day,
@@ -444,6 +535,17 @@ def apply_keyword_plans(
                     "message": json.dumps(message, ensure_ascii=False),
                 },
             )
+            if success:
+                start_observation_after_keyword_write(
+                    db,
+                    action_id=action_id,
+                    campaign_id=plan.campaign_id,
+                    nm_id=plan.nm_id,
+                    keyword=plan.keyword,
+                    action_date=day,
+                    captured_at=now,
+                    daily_snapshot=plan.stats.get("daily_snapshot"),
+                )
     if disables:
         disable_keywords = [plan.keyword for plan in disables]
         try:
@@ -459,7 +561,14 @@ def apply_keyword_plans(
                 all(bool((verified.get(keyword) or {}).get("in_minus")) for keyword in disable_keywords),
                 {"keywords": disable_keywords, "verified": verified},
             )
+        added_keywords = (
+            set(response.get("added") or [])
+            if isinstance(response, dict) and "added" in response
+            else set(disable_keywords)
+        )
         for plan in disables:
+            if plan.keyword not in added_keywords:
+                continue
             state = verified.get(plan.keyword) or {}
             success = bool(state.get("in_minus"))
             message = {
@@ -473,6 +582,7 @@ def apply_keyword_plans(
                 "r50": plan.r50,
                 "r61": plan.r61,
                 "r76": plan.r76,
+                **keyword_limit_audit_fields(plan.stats.get("write_limit") or {}),
             }
             log_bid_action(
                 db,

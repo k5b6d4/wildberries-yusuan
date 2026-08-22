@@ -26,6 +26,7 @@ from wb.bids.recommendation_bid_rules import (
     recommendation_plan_for_context,
     recommendation_stats_windows,
 )
+from wb.bids.recommendation_observation import sweep_expired_recommendation_observations
 from wb.bids.search_keyword_bid_rules import keyword_plans_for_context, log_keyword_plans
 from wb.storage.bid_sqlite_store import log_bid_check
 from wb.storage.bid_sqlite_store import active_recommendation_observation
@@ -81,10 +82,40 @@ def run_bid_check_once(
     if apply_changes and not selected_ids and not config.get("bid_automation", {}).get("allow_apply_all_campaigns", False):
         raise SystemExit("--apply requires --campaign-id unless bid_automation.allow_apply_all_campaigns=true")
 
+    inspected_campaign_ids = {
+        int(item["id"])
+        for item in config.get("campaigns", [])
+        if item.get("enabled", True) and (not selected_ids or int(item["id"]) in selected_ids)
+    }
+    recommendation_enabled_campaign_ids = {
+        int(item["id"])
+        for item in config.get("campaigns", [])
+        if item.get("enabled", True)
+        and item.get("bid_recommendations_enabled", True)
+        and (not selected_ids or int(item["id"]) in selected_ids)
+    }
+    valid_recommendation_scopes = {
+        (ctx.campaign_id, ctx.nm_id)
+        for ctx in contexts
+        if ctx.status == STATUS_ACTIVE
+        and ctx.campaign_id in recommendation_enabled_campaign_ids
+        and (ctx.advert.get("settings") or {}).get("placements", {}).get("recommendations")
+    }
+    swept_observation_ids = sweep_expired_recommendation_observations(
+        db,
+        rules,
+        now,
+        valid_scopes=valid_recommendation_scopes,
+        inspected_campaign_ids=inspected_campaign_ids,
+    )
+    if swept_observation_ids:
+        print(f"recommendation observation sweep: closed={len(swept_observation_ids)}")
+
     recommendation_contexts = [
         ctx
         for ctx in contexts
         if ctx.status in {STATUS_ACTIVE, STATUS_PAUSED}
+        and ctx.campaign_id in recommendation_enabled_campaign_ids
         and (ctx.advert.get("settings") or {}).get("placements", {}).get("recommendations")
     ]
     prefetched_recommendation_stats = (
@@ -122,7 +153,11 @@ def run_bid_check_once(
                 )
                 print(f"{ctx.campaign_id}/{ctx.nm_id}: search error: {exc}")
 
-        if run_recommendations and (ctx.advert.get("settings") or {}).get("placements", {}).get("recommendations"):
+        if (
+            run_recommendations
+            and ctx.campaign_id in recommendation_enabled_campaign_ids
+            and (ctx.advert.get("settings") or {}).get("placements", {}).get("recommendations")
+        ):
             plan = recommendation_plan_for_context(
                 token,
                 ctx,
