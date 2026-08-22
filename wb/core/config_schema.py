@@ -381,6 +381,15 @@ def validate_campaigns(campaigns: list[Any]) -> None:
             )
         if "spend_share_lt_pct" in campaign:
             _positive_number(campaign["spend_share_lt_pct"], f"campaigns[{index}].spend_share_lt_pct")
+        if "no_order_spend_limit" in campaign:
+            _positive_number(campaign["no_order_spend_limit"], f"campaigns[{index}].no_order_spend_limit")
+        if "stock_min" in campaign:
+            _positive_int(campaign["stock_min"], f"campaigns[{index}].stock_min", allow_zero=True)
+        if "skip_stock_check" in campaign:
+            _require(
+                isinstance(campaign["skip_stock_check"], bool),
+                f"campaigns[{index}].skip_stock_check must be boolean",
+            )
 
 
 def validate_config(config: dict[str, Any]) -> dict[str, Any]:

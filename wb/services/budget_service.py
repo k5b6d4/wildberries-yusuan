@@ -625,12 +625,17 @@ def stock_and_performance_ok(
     order_sum: float,
     rules: dict[str, Any],
 ) -> bool:
-    skip_stock = any(sku.startswith(tuple(rules["stock_skip_prefixes"])) for sku in skus)
+    skip_stock = bool(rules.get("skip_stock_check", False)) or any(
+        sku.startswith(tuple(rules["stock_skip_prefixes"])) for sku in skus
+    )
     stock_ok = skip_stock or quantity >= int(rules["stock_min"])
     if not stock_ok:
         return False
     if order_sum > 0:
         return spend / order_sum * 100 <= float(rules["spend_share_lt_pct"])
+    no_order_spend_limit = rules.get("no_order_spend_limit")
+    if no_order_spend_limit is not None:
+        return spend < float(no_order_spend_limit)
     return spend + int(rules["topup_amount"]) < float(rules["no_order_spend_plus_topup_lt"])
 
 

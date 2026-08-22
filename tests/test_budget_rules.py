@@ -121,6 +121,74 @@ class BudgetRuleTests(unittest.TestCase):
         self.assertIn("spend_share_too_high", above_threshold.blockers)
         self.assertEqual(self.rules["spend_share_lt_pct"], 24)
 
+    def test_campaign_no_order_spend_limit_blocks_at_daily_limit(self) -> None:
+        campaign_rules = effective_campaign_rules(self.rules, {"no_order_spend_limit": 1000})
+
+        below_limit = decide(
+            STATUS_ACTIVE,
+            100,
+            30,
+            ["SKU-1"],
+            999,
+            0,
+            campaign_rules,
+            False,
+            self.usage,
+            False,
+        )
+        at_limit = decide(
+            STATUS_ACTIVE,
+            100,
+            30,
+            ["SKU-1"],
+            1000,
+            0,
+            campaign_rules,
+            False,
+            self.usage,
+            False,
+        )
+
+        self.assertTrue(below_limit.should_topup)
+        self.assertFalse(at_limit.should_topup)
+        self.assertIn("no_order_spend_limit", at_limit.blockers)
+        self.assertNotIn("no_order_spend_limit", self.rules)
+
+    def test_campaign_stock_threshold_override_allows_empty_sku_from_stock_api(self) -> None:
+        campaign_rules = effective_campaign_rules(self.rules, {"stock_min": 4})
+
+        allowed = decide(
+            STATUS_PAUSED,
+            0,
+            4,
+            [],
+            10,
+            100,
+            campaign_rules,
+            False,
+            self.usage,
+            True,
+        )
+        blocked = decide(
+            STATUS_PAUSED,
+            0,
+            3,
+            [],
+            10,
+            100,
+            campaign_rules,
+            False,
+            self.usage,
+            True,
+        )
+
+        self.assertTrue(allowed.should_topup)
+        self.assertTrue(allowed.should_start)
+        self.assertNotIn("stock_below_threshold", allowed.blockers)
+        self.assertFalse(blocked.should_topup)
+        self.assertIn("stock_below_threshold", blocked.blockers)
+        self.assertEqual(self.rules["stock_min"], 30)
+
     def test_paused_zero_budget_requires_auto_start_flag(self) -> None:
         decision = decide(
             STATUS_PAUSED,

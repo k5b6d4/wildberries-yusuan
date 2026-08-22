@@ -20,6 +20,12 @@ def effective_campaign_rules(rules: dict[str, Any], campaign: dict[str, Any]) ->
     effective_rules = dict(rules)
     if "spend_share_lt_pct" in campaign:
         effective_rules["spend_share_lt_pct"] = campaign["spend_share_lt_pct"]
+    if "no_order_spend_limit" in campaign:
+        effective_rules["no_order_spend_limit"] = campaign["no_order_spend_limit"]
+    if "stock_min" in campaign:
+        effective_rules["stock_min"] = campaign["stock_min"]
+    if campaign.get("skip_stock_check", False):
+        effective_rules["skip_stock_check"] = True
     return effective_rules
 
 
@@ -142,7 +148,9 @@ def decide(
     blockers: list[str] = []
     topup_amount = int(rules["topup_amount"])
 
-    skip_stock = any(sku.startswith(tuple(rules["stock_skip_prefixes"])) for sku in skus)
+    skip_stock = bool(rules.get("skip_stock_check", False)) or any(
+        sku.startswith(tuple(rules["stock_skip_prefixes"])) for sku in skus
+    )
     stock_ok = skip_stock or quantity >= int(rules["stock_min"])
     if not stock_ok:
         blockers.append("stock_below_threshold")
@@ -153,7 +161,11 @@ def decide(
         if not performance_ok:
             blockers.append("spend_share_too_high")
     else:
-        performance_ok = spend + topup_amount < float(rules["no_order_spend_plus_topup_lt"])
+        no_order_spend_limit = rules.get("no_order_spend_limit")
+        if no_order_spend_limit is not None:
+            performance_ok = spend < float(no_order_spend_limit)
+        else:
+            performance_ok = spend + topup_amount < float(rules["no_order_spend_plus_topup_lt"])
         if not performance_ok:
             blockers.append("no_order_spend_limit")
 
